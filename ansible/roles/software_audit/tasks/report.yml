@@ -4,13 +4,7 @@
 
 - name: Сформировать список проверенных хостов и имя файла отчета
   ansible.builtin.set_fact:
-    software_audit_hosts_list: >-
-      {{
-        query(
-          'ansible.builtin.inventory_hostnames',
-          hosts | default('', true) | string | replace(';', ',') | split(',') | map('trim') | reject('equalto', '') | join(',')
-        )
-      }}
+    software_audit_hosts_list: "{{ query('ansible.builtin.inventory_hostnames', _hosts_pattern) }}"
     software_audit_report_slug: >-
       {{
         'all'
@@ -20,6 +14,13 @@
           if (software_audit_targets_list | length <= 3)
           else ('multi_' ~ (software_audit_targets_list | length) ~ '_profiles')
         )
+      }}
+  vars:
+    _hosts_pattern: >-
+      {{
+        (hosts | join(','))
+        if (hosts is defined and hosts is sequence and hosts is not string)
+        else (hosts | default('', true) | string | replace(';', ',') | split(',') | map('trim') | reject('equalto', '') | join(','))
       }}
 
 - name: Создать каталог для отчетов на adm.lin

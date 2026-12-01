@@ -6,8 +6,45 @@ software_audit_csv_sep: ";"
 # UTF-8 BOM для корректного отображения кириллицы в Excel
 software_audit_csv_bom: true
 
-software_audit_profiles:
+# Сбор прослушиваемых TCP-портов на хосте (ss с fallback на netstat)
+software_audit_collect_ports: true
 
+# Глубокий поиск на локальных ФС хоста (/var/lib намеренно исключен)
+software_audit_deep_fs_scan: true
+software_audit_fs_roots:
+  - /opt
+  - /usr/local
+  - /srv
+  - /app
+software_audit_fs_maxdepth: 5
+
+# Доверенные системные префиксы, из которых разрешен запуск бинарников (-v/-version)
+# при условии владельца root (uid=0) и отсутствия прав записи у group/other
+software_audit_trusted_bin_prefixes:
+  - /usr/bin/
+  - /usr/sbin/
+  - /bin/
+  - /sbin/
+  - /usr/lib/jvm/
+  - /opt/remi/
+  - /opt/rh/
+
+# Чтение версий из метаданных контейнеров (inspect без exec, только whitelist ENV)
+software_audit_container_inspect: true
+# Глубокая проверка остальных запущенных контейнеров (без запуска JVM)
+software_audit_deep_container_scan: true
+# Опциональное глобальное исключение контейнеров поверх профильных правил
+software_audit_global_exclude_container_regex: ""
+
+# Сбор контейнеров Kubernetes через crictl
+software_audit_collect_crictl: true
+software_audit_crictl_endpoints:
+  - /run/containerd/containerd.sock
+  - /var/run/containerd/containerd.sock
+  - /run/crio/crio.sock
+  - /var/run/cri-dockerd.sock
+
+software_audit_profiles:
   grafana:
     rpm_packages:
       - grafana
@@ -20,7 +57,12 @@ software_audit_profiles:
     host_binaries:
       - grafana-server
       - grafana
+    process_regex: "^grafana(-server)?$"
     container_regex: "grafana"
+    exclude_container_regex: "(^|[/:_.-])(exporter|image[-_.]?renderer|grafana[-_.]?agent|promtail|loki|alloy|k6)([/:_.-]|$)"
+    inspect_env_keys:
+      - GF_VERSION
+      - GRAFANA_VERSION
     version_cmd: "grafana server -v 2>/dev/null || grafana-server -v 2>/dev/null"
 
   httpd:
@@ -32,7 +74,12 @@ software_audit_profiles:
     host_binaries:
       - httpd
       - apache2
+    process_regex: "^(httpd|apache2)$"
     container_regex: "(^|[/:_-])(httpd|apache2)([/:_.-]|$)|php[^ ]*-apache"
+    exclude_container_regex: "(^|[/:_.-])(exporter|prometheus)([/:_.-]|$)"
+    inspect_env_keys:
+      - HTTPD_VERSION
+      - APACHE_VERSION
     version_cmd: "httpd -v 2>/dev/null | head -n1 || apache2 -v 2>/dev/null | head -n1"
 
   nginx:
@@ -49,7 +96,12 @@ software_audit_profiles:
       - nginx-plus
     host_binaries:
       - nginx
+    process_regex: "^nginx$"
     container_regex: "(^|[/:_-])nginx([/:_.-]|$)"
+    exclude_container_regex: "(^|[/:_.-])(exporter|prometheus[-_.]?exporter|certbot|acme)([/:_.-]|$)"
+    inspect_env_keys:
+      - NGINX_VERSION
+      - BITNAMI_APP_VERSION
     version_cmd: "nginx -v 2>&1 | head -n1"
 
   redis:
@@ -64,127 +116,13 @@ software_audit_profiles:
       - redis-stack-server
     host_binaries:
       - redis-server
+    process_regex: "^redis-(server|sentinel)$"
     container_regex: "(^|[/:_-])redis([/:_.-]|$)"
+    exclude_container_regex: "(^|[/:_.-])(exporter|commander|insight|redisinsight|prometheus)([/:_.-]|$)"
+    inspect_env_keys:
+      - REDIS_VERSION
+      - REDIS_STACK_VERSION
     version_cmd: "redis-server -v 2>/dev/null | head -n1"
-
-  tomcat:
-      rpm_packages:
-        - tomcat
-        - tomcat8
-        - tomcat9
-        - tomcat10
-        - tomcat11
-      deb_packages:
-        - tomcat
-        - tomcat8
-        - tomcat9
-        - tomcat10
-        - tomcat11
-      host_binaries:
-        - catalina.sh
-        - tomcat
-        - tomcat9
-        - tomcat10
-      # Намеренно пусто: в ss имя процесса просто "java", чтобы не цеплять Kafka/Keycloak.
-      # Порты конкретных Java-процессов с Tomcat собирает extra_host_cmd ниже.
-      process_regex: ""
-      container_regex: "(^|[/:_-])tomcat([/:_.-]|$)"
-      exclude_container_regex: "(^|[/:_.-])(exporter|prometheus)([/:_.-]|$)"
-      version_cmd: "catalina.sh version 2>/dev/null | sed -n 's/^Server version: //p' | head -n1"
-      extra_host_cmd: |
-        run_priv() {
-          if [ "$(id -u)" -eq 0 ]; then
-            "$@"
-          elif sudo -n "$@" >/dev/null 2>&1; then
-            sudo -n "$@"
-          else
-            "$@"
-          fi
-        }
-
-        ps -eo pid=,args= 2>/dev/null | while read -r pid args; do
-          case "$args" in
-            *java*) ;;
-            *) continue ;;
-          esac
-
-          # Пропускаем процессы внутри контейнеров (их отдельно учтет блок Docker/Podman)
-          if grep -qE '(docker|containerd|libpod|kubepods|crio)' "/proc/${pid}/cgroup" 2>/dev/null; then
-            continue
-          fi
-
-          kind=""
-          ver=""
-          detail=""
-
-          # 1) Standalone / bundled Tomcat (распакован в /opt и т.п.)
-          case "$args" in
-            *catalina.home=*|*catalina.base=*|*org.apache.catalina*|*apache-tomcat*)
-              kind="java_tomcat_standalone"
-              chome=$(printf '%s\n' "$args" | sed -n 's/.*-Dcatalina\.home=\([^[:space:]]*\).*/\1/p' | head -n1)
-              [ -n "$chome" ] || chome=$(printf '%s\n' "$args" | sed -n 's/.*-Dcatalina\.base=\([^[:space:]]*\).*/\1/p' | head -n1)
-              if [ -n "$chome" ] && run_priv test -r "$chome/RELEASE-NOTES" 2>/dev/null; then
-                ver=$(run_priv grep -m1 'Apache Tomcat Version' "$chome/RELEASE-NOTES" 2>/dev/null | sed 's/^ *//; s/ *$//')
-              fi
-              if [ -z "$ver" ] && [ -n "$chome" ] && run_priv test -r "$chome/lib/catalina.jar" 2>/dev/null; then
-                if command -v unzip >/dev/null 2>&1; then
-                  ver=$(timeout 2 run_priv unzip -p "$chome/lib/catalina.jar" org/apache/catalina/util/ServerInfo.properties 2>/dev/null | sed -n 's/^server\.info=//p' | head -n1 || true)
-                elif command -v python3 >/dev/null 2>&1; then
-                  ver=$(timeout 2 run_priv python3 -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(z.read('org/apache/catalina/util/ServerInfo.properties').decode('utf-8','ignore'))" "$chome/lib/catalina.jar" 2>/dev/null | sed -n 's/^server\.info=//p' | head -n1 || true)
-                fi
-              fi
-              if [ -z "$ver" ] && [ -n "$chome" ]; then
-                ver=$(printf '%s\n' "$chome" | grep -oE 'apache-tomcat-[0-9][0-9A-Za-z._-]*' | head -n1)
-              fi
-              detail="pid=${pid}; path=${chome:-from_cmdline}"
-              ;;
-          esac
-
-          # 2) Встроенный Tomcat в загруженных JAR (maps / fd процесса)
-          if [ -z "$kind" ]; then
-            map_hit=$(run_priv cat "/proc/${pid}/maps" 2>/dev/null | grep -oE '(tomcat-embed-core-[0-9][0-9A-Za-z._-]*\.jar|apache-tomcat-[0-9][0-9A-Za-z._-]*|catalina\.jar)' | head -n1 || true)
-            if [ -n "$map_hit" ]; then
-              kind="java_tomcat_embedded"
-              ver="$map_hit"
-              detail="pid=${pid}; mapped=${map_hit}"
-            fi
-          fi
-
-          # 3) Встроенный Tomcat внутри Spring Boot / fat-JAR (быстрое чтение оглавления ZIP)
-          if [ -z "$kind" ]; then
-            jar_path=$(printf '%s\n' "$args" | sed -n 's/.*-jar[[:space:]][[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n1)
-            case "$jar_path" in
-              /*) ;;
-              ?*)
-                pcwd=$(run_priv readlink "/proc/${pid}/cwd" 2>/dev/null || true)
-                [ -n "$pcwd" ] && jar_path="${pcwd}/${jar_path}"
-                ;;
-            esac
-            if [ -n "$jar_path" ] && run_priv test -r "$jar_path" 2>/dev/null; then
-              jar_hit=""
-              if command -v unzip >/dev/null 2>&1; then
-                jar_hit=$(timeout 2 run_priv unzip -Z1 "$jar_path" 2>/dev/null | grep -oE 'tomcat-embed-core-[0-9][0-9A-Za-z._-]*\.jar' | head -n1 || true)
-              elif command -v python3 >/dev/null 2>&1; then
-                jar_hit=$(timeout 2 run_priv python3 -c "import sys,zipfile,re; z=zipfile.ZipFile(sys.argv[1]); print('\n'.join(re.findall(r'tomcat-embed-core-[0-9][0-9A-Za-z._-]*\.jar', '\n'.join(z.namelist()))))" "$jar_path" 2>/dev/null | head -n1 || true)
-              fi
-              if [ -n "$jar_hit" ]; then
-                kind="java_tomcat_embedded"
-                ver="$jar_hit"
-                detail="pid=${pid}; jar=${jar_path}"
-              fi
-            fi
-          fi
-
-          if [ -n "$kind" ]; then
-            p_ports=""
-            if command -v ss >/dev/null 2>&1; then
-              p_ports=$(run_priv ss -lntp 2>/dev/null | awk -v pid="$pid" '$1=="LISTEN" && (index($0, "pid=" pid ",") > 0 || index($0, "," pid ",") > 0) {print $4}' | sort -u | tr '\n' ';' | sed 's/;$//; s/;/; /g')
-            fi
-            safe_ver=$(printf '%s' "${ver:-unknown}" | tr '\r\n"|' '    ' | cut -c1-120)
-            safe_det=$(printf '%s' "$detail" | tr '\r\n"|' '    ' | cut -c1-180)
-            printf '%s|pid:%s|running|%s|%s|%s\n' "$kind" "$pid" "$safe_ver" "$p_ports" "$safe_det"
-          fi
-        done
 
   nodejs:
     rpm_packages:
@@ -201,8 +139,9 @@ software_audit_profiles:
       - nodejs
     process_regex: "^(node|nodejs)$"
     container_regex: "(^|[/:_-])(node|nodejs)([/:_.-]|$)"
-    # Обязательно исключаем Prometheus node-exporter
     exclude_container_regex: "(^|[/:_.-])(node[-_.]?exporter|exporter|prometheus|kube[-_.]?node)([/:_.-]|$)"
+    inspect_env_keys:
+      - NODE_VERSION
     version_cmd: "node -v 2>/dev/null | head -n1"
 
   postgresql:
@@ -232,6 +171,10 @@ software_audit_profiles:
     process_regex: "^(postgres|postmaster)$"
     container_regex: "(^|[/:_-])(postgres|postgresql|postgis|timescaledb)([/:_.-]|$)"
     exclude_container_regex: "(^|[/:_.-])(exporter|pgadmin|pgbouncer|backup|client|prometheus)([/:_.-]|$)"
+    inspect_env_keys:
+      - PG_VERSION
+      - POSTGRES_VERSION
+      - PG_MAJOR
     version_cmd: "postgres --version 2>/dev/null | head -n1 || psql --version 2>/dev/null | head -n1"
 
   sqlite:
@@ -243,8 +186,620 @@ software_audit_profiles:
       - libsqlite3-0
     host_binaries:
       - sqlite3
-    # SQLite — встроенная библиотека, а не сетевой демон
     process_regex: ""
     container_regex: "(^|[/:_-])sqlite([/:_.-]|$)"
     exclude_container_regex: "(^|[/:_.-])(exporter|prometheus)([/:_.-]|$)"
+    inspect_env_keys:
+      - SQLITE_VERSION
     version_cmd: "sqlite3 --version 2>/dev/null | awk '{print $1}'"
+
+  tomcat:
+    rpm_packages:
+      - tomcat
+      - tomcat8
+      - tomcat9
+      - tomcat10
+      - tomcat11
+      - tomcat-lib
+    rpm_package_regex: "^(tomcat[0-9]*(-lib)?|apache-tomcat[0-9.-]*)$"
+    deb_packages:
+      - tomcat
+      - tomcat8
+      - tomcat9
+      - tomcat10
+      - tomcat11
+      - libtomcat9-java
+      - libtomcat10-java
+    deb_package_regex: "^(tomcat[0-9]*|libtomcat[0-9]*-java)$"
+    host_binaries:
+      - catalina.sh
+      - tomcat
+      - tomcat9
+      - tomcat10
+    process_regex: ""
+    container_regex: "(^|[/:_-])tomcat([/:_.-]|$)"
+    exclude_container_regex: "(^|[/:_.-])(exporter|prometheus)([/:_.-]|$)"
+    inspect_env_keys:
+      - TOMCAT_VERSION
+      - TOMCAT_MAJOR
+    inspect_detect_env_keys:
+      - TOMCAT_VERSION
+    # Только чтение файлов без запуска catalina.sh и без запуска JVM
+    version_cmd_safe_static: true
+    version_cmd: |
+      for d in "${CATALINA_HOME:-/nonexistent}" /usr/local/tomcat /usr/share/tomcat /usr/share/tomcat9 /usr/share/tomcat10 /opt/bitnami/tomcat; do
+        if [ -r "$d/RELEASE-NOTES" ]; then
+          v=$(grep -m1 'Apache Tomcat Version' "$d/RELEASE-NOTES" 2>/dev/null | sed 's/^ *//; s/ *$//')
+          [ -n "$v" ] && { printf '%s\n' "$v"; exit 0; }
+        fi
+        if [ -r "$d/lib/catalina.jar" ] && command -v unzip >/dev/null 2>&1; then
+          v=$(unzip -p "$d/lib/catalina.jar" org/apache/catalina/util/ServerInfo.properties 2>/dev/null | sed -n 's/^server\.info=//p' | head -n1 || true)
+          [ -n "$v" ] && { printf '%s\n' "$v"; exit 0; }
+        fi
+      done
+    extra_host_cmd: |
+      SUDO=""
+      if [ "$(id -u)" -ne 0 ] && sudo -n true 2>/dev/null; then
+        SUDO="sudo -n"
+      fi
+
+      extract_catalina_ver() {
+        cjar="$1"
+        cbase=$(dirname "$(dirname "$cjar")")
+        v=""
+        if $SUDO test -r "$cbase/RELEASE-NOTES" 2>/dev/null; then
+          v=$($SUDO grep -m1 'Apache Tomcat Version' "$cbase/RELEASE-NOTES" 2>/dev/null | sed 's/^ *//; s/ *$//')
+        fi
+        if [ -z "$v" ] && $SUDO test -r "$cjar" 2>/dev/null; then
+          if command -v unzip >/dev/null 2>&1; then
+            v=$($SUDO timeout 2 unzip -p "$cjar" org/apache/catalina/util/ServerInfo.properties 2>/dev/null | sed -n 's/^server\.info=//p' | head -n1 || true)
+          elif command -v python3 >/dev/null 2>&1; then
+            v=$($SUDO timeout 2 python3 -c "import sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); print(z.read('org/apache/catalina/util/ServerInfo.properties').decode('utf-8','ignore'))" "$cjar" 2>/dev/null | sed -n 's/^server\.info=//p' | head -n1 || true)
+          fi
+        fi
+        if [ -z "$v" ]; then
+          v=$(printf '%s\n' "$cjar" | grep -oE 'apache-tomcat-[0-9][0-9A-Za-z._-]*' | head -n1)
+        fi
+        printf '%s' "${v:-unknown}"
+      }
+
+      # 1) Живые Java-процессы на хосте (только чтение /proc и ZIP-метаданных)
+      ps -eo pid=,args= 2>/dev/null | while read -r pid args; do
+        case "$args" in
+          *java*) ;;
+          *) continue ;;
+        esac
+        if grep -qE '(docker|containerd|libpod|kubepods|crio)' "/proc/${pid}/cgroup" 2>/dev/null; then
+          continue
+        fi
+
+        kind=""
+        ver=""
+        detail=""
+
+        case "$args" in
+          *catalina.home=*|*catalina.base=*|*org.apache.catalina*|*apache-tomcat*)
+            kind="java_tomcat_standalone"
+            chome=$(printf '%s\n' "$args" | sed -n 's/.*-Dcatalina\.home=\([^[:space:]]*\).*/\1/p' | head -n1)
+            [ -n "$chome" ] || chome=$(printf '%s\n' "$args" | sed -n 's/.*-Dcatalina\.base=\([^[:space:]]*\).*/\1/p' | head -n1)
+            if [ -n "$chome" ] && $SUDO test -r "$chome/lib/catalina.jar" 2>/dev/null; then
+              ver=$(extract_catalina_ver "$chome/lib/catalina.jar")
+            elif [ -n "$chome" ] && $SUDO test -r "$chome/RELEASE-NOTES" 2>/dev/null; then
+              ver=$($SUDO grep -m1 'Apache Tomcat Version' "$chome/RELEASE-NOTES" 2>/dev/null | sed 's/^ *//; s/ *$//')
+            elif [ -n "$chome" ]; then
+              ver=$(printf '%s\n' "$chome" | grep -oE 'apache-tomcat-[0-9][0-9A-Za-z._-]*' | head -n1)
+            fi
+            detail="pid=${pid}; path=${chome:-from_cmdline}"
+            ;;
+        esac
+
+        if [ -z "$kind" ]; then
+          map_hit=$($SUDO cat "/proc/${pid}/maps" 2>/dev/null | grep -oE '(tomcat-embed-core-[0-9][0-9A-Za-z._-]*\.jar|apache-tomcat-[0-9][0-9A-Za-z._-]*|[^[:space:]]*/catalina\.jar)' | head -n1 || true)
+          if [ -n "$map_hit" ]; then
+            case "$map_hit" in
+              */catalina.jar)
+                kind="java_tomcat_standalone"
+                ver=$(extract_catalina_ver "$map_hit")
+                ;;
+              *)
+                kind="java_tomcat_embedded"
+                ver="$map_hit"
+                ;;
+            esac
+            detail="pid=${pid}; mapped=${map_hit}"
+          fi
+        fi
+
+        if [ -z "$kind" ]; then
+          jar_path=$(printf '%s\n' "$args" | sed -n 's/.*-jar[[:space:]][[:space:]]*\([^[:space:]]*\).*/\1/p' | head -n1)
+          case "$jar_path" in
+            /*) ;;
+            ?*)
+              pcwd=$($SUDO readlink "/proc/${pid}/cwd" 2>/dev/null || true)
+              [ -n "$pcwd" ] && jar_path="${pcwd}/${jar_path}"
+              ;;
+          esac
+          if [ -n "$jar_path" ] && $SUDO test -r "$jar_path" 2>/dev/null; then
+            jar_hit=""
+            if command -v unzip >/dev/null 2>&1; then
+              jar_hit=$($SUDO timeout 2 unzip -Z1 "$jar_path" 2>/dev/null | grep -oE 'tomcat-embed-core-[0-9][0-9A-Za-z._-]*\.jar' | head -n1 || true)
+            elif command -v python3 >/dev/null 2>&1; then
+              jar_hit=$($SUDO timeout 2 python3 -c "import sys,zipfile,re; z=zipfile.ZipFile(sys.argv[1]); print('\n'.join(re.findall(r'tomcat-embed-core-[0-9][0-9A-Za-z._-]*\.jar', '\n'.join(z.namelist()))))" "$jar_path" 2>/dev/null | head -n1 || true)
+            fi
+            if [ -n "$jar_hit" ]; then
+              kind="java_tomcat_embedded"
+              ver="$jar_hit"
+              detail="pid=${pid}; jar=${jar_path}"
+            fi
+          fi
+        fi
+
+        if [ -n "$kind" ]; then
+          p_ports=""
+          if command -v ss >/dev/null 2>&1; then
+            p_ports=$($SUDO ss -lntp 2>/dev/null | awk -v pid="$pid" '$1=="LISTEN" && (index($0, "pid=" pid ",") > 0 || index($0, "," pid ",") > 0) {print $4}' | sort -u | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+          fi
+          safe_ver=$(printf '%s' "${ver:-unknown}" | tr '\r\n"|' '    ' | cut -c1-120)
+          safe_det=$(printf '%s' "$detail" | tr '\r\n"|' '    ' | cut -c1-180)
+          printf '%s|pid:%s|running|%s|%s|%s\n' "$kind" "$pid" "$safe_ver" "$p_ports" "$safe_det"
+        fi
+      done
+
+      # 2) Остановленные и встроенные копии Tomcat на локальных ФС (без /var/lib)
+      if [ "${DEEP_FS_SCAN:-1}" = "1" ]; then
+        for root in $FS_ROOTS; do
+          [ -d "$root" ] || continue
+          $SUDO timeout 15 find "$root" -xdev -maxdepth "${FS_MAXDEPTH:-5}" \
+            \( -path '/var/lib/docker' -o -path '/var/lib/containerd' -o -path '/var/lib/containers' -o -path '/var/lib/kubelet' \) -prune \
+            -o -type f \( -name 'catalina.jar' -o -name 'tomcat-embed-core-*.jar' \) -print 2>/dev/null | head -n 50 | \
+          while IFS= read -r fpath; do
+            [ -n "$fpath" ] || continue
+            fname=$(basename "$fpath")
+            if [ "$fname" = "catalina.jar" ]; then
+              fver=$(extract_catalina_ver "$fpath")
+              printf 'fs_tomcat_standalone|%s|on_disk|%s||path=%s\n' "$fpath" "$fver" "$fpath"
+            else
+              printf 'fs_tomcat_embedded|%s|on_disk|%s||path=%s\n' "$fpath" "$fname" "$fpath"
+            fi
+          done
+        done
+      fi
+    deep_container_cmd: |
+      # Безопасный поиск Tomcat внутри контейнера: только чтение файлов и /proc, без запуска JVM
+      found=0
+      for cjar in "${CATALINA_HOME:-/nonexistent}/lib/catalina.jar" /usr/local/tomcat/lib/catalina.jar /usr/share/tomcat*/lib/catalina.jar /opt/*tomcat*/lib/catalina.jar /opt/*/*tomcat*/lib/catalina.jar /opt/bitnami/tomcat/lib/catalina.jar /bitnami/tomcat/lib/catalina.jar; do
+        [ -r "$cjar" ] || continue
+        cbase=$(dirname "$(dirname "$cjar")")
+        ver=""
+        if [ -r "$cbase/RELEASE-NOTES" ]; then
+          ver=$(grep -m1 'Apache Tomcat Version' "$cbase/RELEASE-NOTES" 2>/dev/null | sed 's/^ *//; s/ *$//')
+        fi
+        if [ -z "$ver" ] && command -v unzip >/dev/null 2>&1; then
+          ver=$(unzip -p "$cjar" org/apache/catalina/util/ServerInfo.properties 2>/dev/null | sed -n 's/^server\.info=//p' | head -n1 || true)
+        fi
+        printf '%s|catalina=%s\n' "${ver:-tomcat_found}" "$cjar"
+        found=1
+      done
+      if [ "$found" -eq 0 ]; then
+        for p in /proc/[0-9]*; do
+          [ -r "$p/cmdline" ] || continue
+          cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null || true)
+          case "$cmd" in
+            *catalina.home=*|*catalina.base=*|*org.apache.catalina*|*apache-tomcat*)
+              chome=$(printf '%s\n' "$cmd" | sed -n 's/.*-Dcatalina\.home=\([^[:space:]]*\).*/\1/p' | head -n1)
+              ver=$(printf '%s\n' "$cmd" | grep -oE 'apache-tomcat-[0-9][0-9A-Za-z._-]*' | head -n1)
+              printf '%s|proc_catalina=%s\n' "${ver:-tomcat_in_java}" "${chome:-cmdline}"
+              found=1
+              break
+              ;;
+          esac
+          mhit=$(grep -oE 'tomcat-embed-core-[0-9][0-9A-Za-z._-]*\.jar' "$p/maps" 2>/dev/null | head -n1 || true)
+          if [ -n "$mhit" ]; then
+            printf '%s|embedded_maps=%s\n' "$mhit" "$mhit"
+            found=1
+            break
+          fi
+        done
+      fi
+      if [ "$found" -eq 0 ]; then
+        for d in /app /opt /srv /usr/local; do
+          [ -d "$d" ] || continue
+          ehit=$(find "$d" -maxdepth 4 -type f -name 'tomcat-embed-core-*.jar' 2>/dev/null | head -n1 || true)
+          if [ -n "$ehit" ]; then
+            printf '%s|embedded_fs=%s\n' "$(basename "$ehit")" "$ehit"
+            break
+          fi
+        done
+      fi
+
+  php:
+    rpm_packages:
+      - php
+      - php-cli
+      - php-fpm
+      - php-common
+      - mod_php
+    rpm_package_regex: "^(php([0-9]+)?(-php)?(-(cli|fpm|common|cgi))?|mod_php([0-9]+)?|rh-php[0-9]+-php(-(cli|fpm|common))?)$"
+    deb_packages:
+      - php
+      - php-cli
+      - php-fpm
+      - php-common
+      - libapache2-mod-php
+    deb_package_regex: "^(php([0-9]+\\.[0-9]+)?(-(cli|fpm|common|cgi))?|libapache2-mod-php([0-9]+\\.[0-9]+)?)$"
+    host_binaries:
+      - php
+      - php-fpm
+    process_regex: "^php(-fpm.*|[0-9.]+)?$"
+    container_regex: "(^|[/:_-])(php|php-fpm|wordpress|nextcloud|drupal|phpmyadmin|bitrix|zabbix-web)([/:_.-]|$)"
+    exclude_container_regex: "(^|[/:_.-])(exporter|prometheus)([/:_.-]|$)"
+    inspect_env_keys:
+      - PHP_VERSION
+    inspect_detect_env_keys:
+      - PHP_VERSION
+    version_cmd: "php -v 2>/dev/null | head -n1 || php-fpm -v 2>/dev/null | head -n1"
+    extra_host_cmd: |
+      SUDO=""
+      if [ "$(id -u)" -ne 0 ] && sudo -n true 2>/dev/null; then
+        SUDO="sudo -n"
+      fi
+
+      is_trusted_exec() {
+        p="$1"
+        [ -n "$p" ] && $SUDO test -f "$p" 2>/dev/null && $SUDO test -x "$p" 2>/dev/null || return 1
+        real=$($SUDO readlink -f "$p" 2>/dev/null || printf '%s' "$p")
+        ok=0
+        for pref in $TRUSTED_PREFIXES; do
+          case "$real" in
+            "$pref"*) ok=1; break ;;
+          esac
+        done
+        [ "$ok" -eq 1 ] || return 1
+        uid=$($SUDO stat -c '%u' "$real" 2>/dev/null || printf '999')
+        [ "$uid" = "0" ] || return 1
+        mode=$($SUDO stat -c '%a' "$real" 2>/dev/null || printf '777')
+        go=$(printf '00%s' "$mode" | sed 's/.*\(..\)$/\1/')
+        case "$go" in
+          *[2367]*) return 1 ;;
+        esac
+        return 0
+      }
+
+      get_php_ver_safe() {
+        real="$1"
+        if is_trusted_exec "$real"; then
+          "$real" -v 2>/dev/null | head -n1 | tr '\r\n"|' '    ' | sed 's/^ *//; s/ *$//' | cut -c1-120 || true
+        else
+          sver=""
+          if command -v strings >/dev/null 2>&1; then
+            sver=$($SUDO timeout 2 strings "$real" 2>/dev/null | grep -m1 -E '^PHP/[0-9]+\.[0-9]+' | head -n1 || true)
+          fi
+          printf '%s' "${sver:-untrusted_path(exec_skipped)}"
+        fi
+      }
+
+      # 1) Все бинарники PHP и PHP-FPM на хосте
+      seen="|"
+      for b in \
+        /usr/bin/php /usr/bin/php[0-9]* /usr/sbin/php-fpm* \
+        /usr/local/bin/php /usr/local/bin/php[0-9]* /usr/local/sbin/php-fpm* \
+        /opt/remi/php*/root/usr/bin/php /opt/remi/php*/root/usr/sbin/php-fpm \
+        /opt/rh/rh-php*/root/usr/bin/php /opt/rh/rh-php*/root/usr/sbin/php-fpm \
+        /opt/plesk/php/*/bin/php /opt/*/bin/php /opt/*/*/bin/php; do
+        [ -x "$b" ] && [ -f "$b" ] || continue
+        bname=$(basename "$b")
+        case "$bname" in
+          php-config*|phpize*|phpdbg*|phar*) continue ;;
+        esac
+        real=$(readlink -f "$b" 2>/dev/null || printf '%s' "$b")
+        case "$seen" in
+          *"|${real}|"*) continue ;;
+        esac
+        seen="${seen}${real}|"
+        ver=$(get_php_ver_safe "$real")
+        printf 'php_binary|%s|installed_bin|%s||path=%s\n' "$real" "${ver:-unknown}" "$b"
+      done
+
+      # 2) Модули Apache mod_php (пассивное чтение через strings)
+      for mod in /usr/lib64/httpd/modules/libphp*.so /usr/lib/httpd/modules/libphp*.so /usr/lib/apache2/modules/libphp*.so /opt/remi/php*/root/usr/lib64/httpd/modules/libphp*.so; do
+        [ -f "$mod" ] || continue
+        real=$(readlink -f "$mod" 2>/dev/null || printf '%s' "$mod")
+        mver=""
+        if command -v strings >/dev/null 2>&1; then
+          mver=$(timeout 2 strings "$real" 2>/dev/null | grep -m1 -E '^PHP/[0-9]+\.[0-9]+' | head -n1 || true)
+        fi
+        printf 'apache_mod_php|%s|installed_module|%s||module=%s\n' "$real" "${mver:-unknown}" "$mod"
+      done
+
+      # 3) Запущенные master-процессы php-fpm с TCP-портами и Unix-сокетами
+      ps -eo pid=,args= 2>/dev/null | while read -r pid args; do
+        case "$args" in
+          *php-fpm*master*) ;;
+          *) continue ;;
+        esac
+        if grep -qE '(docker|containerd|libpod|kubepods|crio)' "/proc/${pid}/cgroup" 2>/dev/null; then
+          continue
+        fi
+        exe=$($SUDO readlink -f "/proc/${pid}/exe" 2>/dev/null || true)
+        ver=""
+        if [ -n "$exe" ]; then
+          ver=$(get_php_ver_safe "$exe")
+        fi
+        p_ports=""
+        if command -v ss >/dev/null 2>&1; then
+          tcp_p=$($SUDO ss -lntp 2>/dev/null | awk -v pid="$pid" '$1=="LISTEN" && (index($0, "pid=" pid ",") > 0 || index($0, "," pid ",") > 0) {print $4}' | sort -u)
+          unix_p=$($SUDO ss -lnxp 2>/dev/null | awk -v pid="$pid" '$2=="LISTEN" && (index($0, "pid=" pid ",") > 0 || index($0, "," pid ",") > 0) {print "unix:" $5}' | sort -u)
+          p_ports=$(printf '%s\n%s\n' "$tcp_p" "$unix_p" | awk 'NF' | sort -u | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+        fi
+        safe_cmd=$(printf '%s' "$args" | tr '\r\n"|' '    ' | cut -c1-160)
+        printf 'php_fpm_process|pid:%s|running|%s|%s|exe=%s; cmd=%s\n' "$pid" "${ver:-unknown}" "$p_ports" "${exe:-unknown}" "$safe_cmd"
+      done
+    deep_container_cmd: |
+      # Поиск PHP, PHP-FPM и Apache mod_php внутри произвольного запущенного контейнера
+      seen="|"
+      for b in \
+        $(command -v php 2>/dev/null || true) \
+        $(command -v php-fpm 2>/dev/null || true) \
+        /usr/bin/php /usr/bin/php[0-9]* /usr/sbin/php-fpm* \
+        /usr/local/bin/php /usr/local/bin/php[0-9]* /usr/local/sbin/php-fpm* \
+        /opt/bitnami/php/bin/php /opt/bitnami/php/sbin/php-fpm \
+        /opt/remi/php*/root/usr/bin/php; do
+        [ -n "$b" ] && [ -x "$b" ] && [ -f "$b" ] || continue
+        bname=$(basename "$b")
+        case "$bname" in
+          php-config*|phpize*|phpdbg*|phar*) continue ;;
+        esac
+        real=$(readlink -f "$b" 2>/dev/null || printf '%s' "$b")
+        case "$seen" in
+          *"|${real}|"*) continue ;;
+        esac
+        seen="${seen}${real}|"
+        ver=$("$real" -v 2>/dev/null | head -n1 || true)
+        [ -n "$ver" ] && printf '%s|bin=%s\n' "$ver" "$real"
+      done
+      for mod in /usr/lib/apache2/modules/libphp*.so /usr/local/apache2/modules/libphp*.so /usr/lib64/httpd/modules/libphp*.so; do
+        [ -f "$mod" ] || continue
+        printf 'mod_php|module=%s\n' "$mod"
+      done
+
+  java:
+    rpm_packages:
+      - java-1.8.0-openjdk
+      - java-1.8.0-openjdk-headless
+      - java-11-openjdk
+      - java-11-openjdk-headless
+      - java-17-openjdk
+      - java-17-openjdk-headless
+      - java-21-openjdk
+      - java-21-openjdk-headless
+    rpm_package_regex: "^(java-([0-9]+\\.[0-9]+\\.[0-9]+|[0-9]+|latest)-openjdk(-headless|-devel)?|jdk[-0-9._]*|jre[-0-9._]*|java-[0-9]+-(amazon-corretto|temurin|zulu|bellsoft|liberica|sapmachine|axiom).*|temurin-[0-9]+-(jdk|jre)|zulu[0-9]+-(jdk|jre)|bellsoft-java[0-9]+.*|axiomjdk.*)$"
+    deb_packages:
+      - openjdk-8-jre-headless
+      - openjdk-11-jre-headless
+      - openjdk-17-jre-headless
+      - openjdk-21-jre-headless
+      - default-jre
+      - default-jdk
+    deb_package_regex: "^(openjdk-[0-9]+-(jdk|jre)(-headless)?|default-(jdk|jre)(-headless)?|oracle-java[0-9]+-(installer|jdk|jre)|temurin-[0-9]+-(jdk|jre)|zulu[0-9]+-(jdk|jre)|bellsoft-java[0-9]+.*|java-[0-9]+-amazon-corretto.*)$"
+    host_binaries:
+      - java
+    process_regex: ""
+    container_regex: "(^|[/:_-])(java|openjdk|temurin|eclipse-temurin|corretto|amazoncorretto|liberica|zulu|sapmachine|adoptopenjdk|axiomjdk|jre|jdk)([/:_.-]|$)"
+    exclude_container_regex: ""
+    inspect_env_keys:
+      - JAVA_VERSION
+      - JDK_VERSION
+      - JRE_VERSION
+    inspect_detect_env_keys:
+      - JAVA_VERSION
+      - JDK_VERSION
+      - JRE_VERSION
+    # Только чтение $JAVA_HOME/release без запуска второй JVM (нулевой риск OOMKiller)
+    version_cmd_safe_static: true
+    version_cmd: |
+      for rf in "${JAVA_HOME:-/nonexistent}/release" /opt/java/openjdk/release /usr/lib/jvm/*/release /usr/java/*/release /opt/bitnami/java/release; do
+        [ -r "$rf" ] || continue
+        jv=$(sed -n 's/^JAVA_VERSION="\?\([^"]*\)"\?$/\1/p' "$rf" | head -n1)
+        ji=$(sed -n 's/^IMPLEMENTOR="\?\([^"]*\)"\?$/\1/p' "$rf" | head -n1)
+        if [ -n "$jv" ]; then
+          printf '%s%s\n' "$jv" "${ji:+ ($ji)}"
+          exit 0
+        fi
+      done
+    extra_host_cmd: |
+      SUDO=""
+      if [ "$(id -u)" -ne 0 ] && sudo -n true 2>/dev/null; then
+        SUDO="sudo -n"
+      fi
+
+      is_trusted_exec() {
+        p="$1"
+        [ -n "$p" ] && $SUDO test -f "$p" 2>/dev/null && $SUDO test -x "$p" 2>/dev/null || return 1
+        real=$($SUDO readlink -f "$p" 2>/dev/null || printf '%s' "$p")
+        ok=0
+        for pref in $TRUSTED_PREFIXES; do
+          case "$real" in
+            "$pref"*) ok=1; break ;;
+          esac
+        done
+        [ "$ok" -eq 1 ] || return 1
+        uid=$($SUDO stat -c '%u' "$real" 2>/dev/null || printf '999')
+        [ "$uid" = "0" ] || return 1
+        mode=$($SUDO stat -c '%a' "$real" 2>/dev/null || printf '777')
+        go=$(printf '00%s' "$mode" | sed 's/.*\(..\)$/\1/')
+        case "$go" in
+          *[2367]*) return 1 ;;
+        esac
+        return 0
+      }
+
+      read_java_release() {
+        real="$1"
+        jbin=$(dirname "$real")
+        jroot=$(dirname "$jbin")
+        jparent=$(dirname "$jroot")
+        for rf in "$jroot/release" "$jparent/release"; do
+          if $SUDO test -r "$rf" 2>/dev/null; then
+            jv=$($SUDO sed -n 's/^JAVA_VERSION="\?\([^"]*\)"\?$/\1/p' "$rf" 2>/dev/null | head -n1)
+            ji=$($SUDO sed -n 's/^IMPLEMENTOR="\?\([^"]*\)"\?$/\1/p' "$rf" 2>/dev/null | head -n1)
+            if [ -n "$jv" ]; then
+              printf '%s%s' "$jv" "${ji:+ ($ji)}"
+              return 0
+            fi
+          fi
+        done
+        return 1
+      }
+
+      get_java_ver_safe() {
+        real="$1"
+        # 1) Сначала читаем текстовый файл release (без запуска JVM)
+        rver=$(read_java_release "$real" 2>/dev/null || true)
+        if [ -n "$rver" ]; then
+          printf '%s' "$rver"
+          return 0
+        fi
+        # 2) Fallback на -version только для доверенных системных root-бинарников
+        if is_trusted_exec "$real"; then
+          out=$(timeout 2 "$real" -version 2>&1 | tr '\r\n"|' '    ' | sed 's/  */ /g; s/^ //; s/ $//' | cut -c1-120 || true)
+          if printf '%s\n' "$out" | grep -Eiq '(java|openjdk|runtime|vm|corretto|temurin|zulu|liberica|graal|axiom)'; then
+            printf '%s' "$out"
+            return 0
+          fi
+          return 1
+        fi
+        # 3) Недоверенный путь без файла release: не исполняем
+        printf 'untrusted_path(no_release_exec_skipped)'
+        return 0
+      }
+
+      seen_bins="|"
+      check_host_java() {
+        jb="$1"
+        [ -n "$jb" ] && $SUDO test -f "$jb" 2>/dev/null && $SUDO test -x "$jb" 2>/dev/null || return 0
+        real=$($SUDO readlink -f "$jb" 2>/dev/null || printf '%s' "$jb")
+        case "$seen_bins" in
+          *"|${real}|"*) return 0 ;;
+        esac
+        ver=$(get_java_ver_safe "$real") || return 0
+        [ -n "$ver" ] || return 0
+        seen_bins="${seen_bins}${real}|"
+        jdir=$(dirname "$real")
+        jtype="jre"
+        $SUDO test -x "$jdir/javac" 2>/dev/null && jtype="jdk"
+        printf 'java_binary|%s|installed_bin|%s||type=%s; path=%s\n' "$real" "$ver" "$jtype" "$jb"
+      }
+
+      # 1) Установленные JDK/JRE в стандартных каталогах
+      check_host_java "$(command -v java 2>/dev/null || true)"
+      for jb in \
+        /usr/bin/java /usr/local/bin/java \
+        /usr/lib/jvm/*/bin/java /usr/lib/jvm/*/jre/bin/java \
+        /usr/java/*/bin/java /usr/java/*/jre/bin/java \
+        /opt/java/*/bin/java /opt/*/bin/java /opt/*/*/bin/java /opt/*/*/jre/bin/java \
+        /usr/local/*/bin/java; do
+        check_host_java "$jb"
+      done
+
+      # 2) Встроенные JRE/JDK на локальных ФС (без /var/lib и без исполнения недоверенных файлов)
+      if [ "${DEEP_FS_SCAN:-1}" = "1" ]; then
+        for root in $FS_ROOTS; do
+          [ -d "$root" ] || continue
+          $SUDO timeout 15 find "$root" -xdev -maxdepth "${FS_MAXDEPTH:-5}" \
+            \( -path '/var/lib/docker' -o -path '/var/lib/containerd' -o -path '/var/lib/containers' -o -path '/var/lib/kubelet' \) -prune \
+            -o -type f -name 'java' -perm -111 -print 2>/dev/null | head -n 50 | \
+          while IFS= read -r fpath; do
+            check_host_java "$fpath"
+          done
+        done
+      fi
+
+      # 3) Все запущенные Java-процессы на хосте (вне контейнеров)
+      ps -eo pid=,comm=,args= 2>/dev/null | while read -r pid comm args; do
+        case "$comm $args" in
+          *java*) ;;
+          *) continue ;;
+        esac
+        if grep -qE '(docker|containerd|libpod|kubepods|crio)' "/proc/${pid}/cgroup" 2>/dev/null; then
+          continue
+        fi
+
+        exe=$($SUDO readlink -f "/proc/${pid}/exe" 2>/dev/null || true)
+        if [ -n "$exe" ]; then
+          ebase=$(basename "$exe")
+          case "$ebase" in
+            java|java[0-9]*) ;;
+            *) continue ;;
+          esac
+        else
+          case "$comm" in
+            java) ;;
+            *) continue ;;
+          esac
+          arg0=$(printf '%s\n' "$args" | awk '{print $1}')
+          [ -x "$arg0" ] && exe=$(readlink -f "$arg0" 2>/dev/null || printf '%s' "$arg0")
+        fi
+
+        ver=""
+        jtype="unknown"
+        if [ -n "$exe" ]; then
+          ver=$(get_java_ver_safe "$exe" || true)
+          jdir=$(dirname "$exe")
+          jtype="jre"
+          $SUDO test -x "$jdir/javac" 2>/dev/null && jtype="jdk"
+        fi
+
+        p_ports=""
+        if command -v ss >/dev/null 2>&1; then
+          p_ports=$($SUDO ss -lntp 2>/dev/null | awk -v pid="$pid" '$1=="LISTEN" && (index($0, "pid=" pid ",") > 0 || index($0, "," pid ",") > 0) {print $4}' | sort -u | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+        fi
+        safe_cmd=$(printf '%s' "$args" | tr '\r\n"|' '    ' | cut -c1-150)
+        printf 'java_process|pid:%s|running|%s|%s|type=%s; exe=%s; cmd=%s\n' \
+          "$pid" "${ver:-unknown}" "$p_ports" "$jtype" "${exe:-unreadable(no_root)}" "$safe_cmd"
+      done
+    deep_container_cmd: |
+      # Нулевой запуск JVM в контейнере: читаем только файлы release и /proc/*/exe
+      seen="|"
+      check_cjava() {
+        jb="$1"
+        [ -n "$jb" ] && [ -x "$jb" ] && [ -f "$jb" ] || return 0
+        real=$(readlink -f "$jb" 2>/dev/null || printf '%s' "$jb")
+        case "$seen" in
+          *"|${real}|"*) return 0 ;;
+        esac
+        seen="${seen}${real}|"
+        jbin=$(dirname "$real")
+        jroot=$(dirname "$jbin")
+        jparent=$(dirname "$jroot")
+        jtype="jre"
+        [ -x "$jbin/javac" ] && jtype="jdk"
+        ver=""
+        for rf in "$jroot/release" "$jparent/release"; do
+          if [ -r "$rf" ]; then
+            jv=$(sed -n 's/^JAVA_VERSION="\?\([^"]*\)"\?$/\1/p' "$rf" 2>/dev/null | head -n1)
+            ji=$(sed -n 's/^IMPLEMENTOR="\?\([^"]*\)"\?$/\1/p' "$rf" 2>/dev/null | head -n1)
+            if [ -n "$jv" ]; then
+              ver="${jv}${ji:+ ($ji)}"
+              break
+            fi
+          fi
+        done
+        printf '%s|type=%s; bin=%s\n' "${ver:-java_detected(no_release_file)}" "$jtype" "$real"
+      }
+
+      check_cjava "$(command -v java 2>/dev/null || true)"
+      [ -n "${JAVA_HOME:-}" ] && check_cjava "$JAVA_HOME/bin/java"
+      for jb in \
+        /usr/bin/java /usr/local/bin/java \
+        /usr/lib/jvm/*/bin/java /usr/lib/jvm/*/jre/bin/java \
+        /usr/java/*/bin/java /usr/java/*/jre/bin/java \
+        /opt/java/openjdk/bin/java /opt/java/*/bin/java \
+        /opt/bitnami/java/bin/java /opt/*/jre/bin/java /opt/*/*/jre/bin/java; do
+        check_cjava "$jb"
+      done
+      for p in /proc/[0-9]*; do
+        pexe=$(readlink -f "$p/exe" 2>/dev/null || true)
+        case "$(basename "${pexe:-x}")" in
+          java|java[0-9]*) check_cjava "$pexe" ;;
+        esac
+      done

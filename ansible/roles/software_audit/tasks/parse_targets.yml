@@ -8,11 +8,17 @@
         targets
         | default(software_audit_targets | default(software_audit_target | default('', true), true), true)
       }}
+    _parsed_input: >-
+      {{
+        (_raw_input | from_json)
+        if (_raw_input is string and (_raw_input | trim | length > 0) and (_raw_input | trim | first == '['))
+        else _raw_input
+      }}
     _raw_list: >-
       {{
-        _raw_input
-        if (_raw_input is sequence and _raw_input is not string)
-        else (_raw_input | string | replace(';', ',') | split(','))
+        _parsed_input
+        if (_parsed_input is sequence and _parsed_input is not string)
+        else (_parsed_input | string | replace(';', ',') | split(','))
       }}
     _cleaned: >-
       {{

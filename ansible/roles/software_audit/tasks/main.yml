@@ -2,22 +2,31 @@
 - name: Подготовить список профилей аудита
   ansible.builtin.import_tasks: parse_targets.yml
 
-- name: Определить семейство пакетного менеджера и ожидаемые пакеты по профилям
+- name: Определить семейство пакетного менеджера, списки и regex пакетов по профилям
   ansible.builtin.set_fact:
     pkg_family: "{{ 'deb' if ansible_facts.pkg_mgr == 'apt' else 'rpm' }}"
     host_expected_packages_by_target: "{{ _by_target | from_json }}"
+    host_package_regex_by_target: "{{ _rx_by_target | from_json }}"
   vars:
     _pkg_key: "{{ 'deb_packages' if ansible_facts.pkg_mgr == 'apt' else 'rpm_packages' }}"
+    _rx_key: "{{ 'deb_package_regex' if ansible_facts.pkg_mgr == 'apt' else 'rpm_package_regex' }}"
     _by_target: >-
       {% set res = {} %}
       {% for t in software_audit_targets_list %}
         {% set _ = res.update({t: software_audit_profiles[t][_pkg_key]}) %}
       {% endfor %}
       {{ res | to_json }}
+    _rx_by_target: >-
+      {% set res = {} %}
+      {% for t in software_audit_targets_list %}
+        {% set _ = res.update({t: software_audit_profiles[t][_rx_key] | default('', true)}) %}
+      {% endfor %}
+      {{ res | to_json }}
 
-- name: Сформировать объединенный список пакетов для однократного поиска на хосте
+- name: Сформировать объединенные списки пакетов и regex для однократного поиска на хосте
   ansible.builtin.set_fact:
     host_all_expected_packages: "{{ host_expected_packages_by_target.values() | list | flatten | unique | list }}"
+    host_all_package_regexes: "{{ host_package_regex_by_target.values() | reject('equalto', '') | unique | list }}"
 
 - name: Сбор пакетов на хосте через package_facts с fallback для legacy/minimal ОС
   block:
@@ -25,17 +34,27 @@
       ansible.builtin.package_facts:
         manager: "{{ 'apt' if pkg_family == 'deb' else 'rpm' }}"
 
-    - name: Отобрать целевые пакеты из package_facts
+    - name: Отобрать целевые пакеты из package_facts (точные имена и regex)
       ansible.builtin.set_fact:
         host_raw_found_packages: "{{ _raw_info | from_json }}"
         facts_source: "package_facts"
       vars:
         _raw_info: >-
           {% set res = {} %}
-          {% for pkg in host_all_expected_packages %}
-            {% if pkg in ansible_facts.packages %}
+          {% for pkg, entries in ansible_facts.packages.items() %}
+            {% set hit = [] %}
+            {% if pkg in host_all_expected_packages %}
+              {% set _ = hit.append(1) %}
+            {% else %}
+              {% for rx in host_all_package_regexes %}
+                {% if pkg is search(rx, ignorecase=True) %}
+                  {% set _ = hit.append(1) %}
+                {% endif %}
+              {% endfor %}
+            {% endif %}
+            {% if hit | length > 0 %}
               {% set vers = [] %}
-              {% for p in ansible_facts.packages[pkg] %}
+              {% for p in entries %}
                 {% set ver = p.version ~ ('-' ~ p.release if (p.release is defined and p.release) else '') %}
                 {% if ver not in vers %}
                   {% set _ = vers.append(ver) %}
@@ -70,7 +89,7 @@
       check_mode: false
       when: pkg_family == 'deb'
 
-    - name: Отобрать целевые пакеты из CLI fallback
+    - name: Отобрать целевые пакеты из CLI fallback (точные имена и regex)
       ansible.builtin.set_fact:
         host_raw_found_packages: "{{ _raw_info | from_json }}"
         facts_source: "cli_fallback"
@@ -89,7 +108,17 @@
             {% if valid %}
               {% set pkg_name = parts[1] if pkg_family == 'deb' else parts[0] %}
               {% set pkg_ver = parts[2] if pkg_family == 'deb' else parts[1] %}
+              {% set hit = [] %}
               {% if pkg_name in host_all_expected_packages %}
+                {% set _ = hit.append(1) %}
+              {% else %}
+                {% for rx in host_all_package_regexes %}
+                  {% if pkg_name is search(rx, ignorecase=True) %}
+                    {% set _ = hit.append(1) %}
+                  {% endif %}
+                {% endfor %}
+              {% endif %}
+              {% if hit | length > 0 %}
                 {% set cur = res.get(pkg_name, []) %}
                 {% if pkg_ver not in cur %}
                   {% set _ = res.update({pkg_name: cur + [pkg_ver]}) %}
@@ -108,8 +137,9 @@
       {% set res = {} %}
       {% for t in software_audit_targets_list %}
         {% set t_pkgs = {} %}
-        {% for pkg in host_expected_packages_by_target[t] %}
-          {% if pkg in host_raw_found_packages %}
+        {% set rx = host_package_regex_by_target[t] %}
+        {% for pkg in (host_raw_found_packages.keys() | sort) %}
+          {% if (pkg in host_expected_packages_by_target[t]) or (rx and (pkg is search(rx, ignorecase=True))) %}
             {% set _ = t_pkgs.update({pkg: host_raw_found_packages[pkg]}) %}
           {% endif %}
         {% endfor %}
@@ -120,8 +150,9 @@
       {% set res = [] %}
       {% for t in software_audit_targets_list %}
         {% set found = [] %}
-        {% for pkg in host_expected_packages_by_target[t] %}
-          {% if pkg in host_raw_found_packages %}
+        {% set rx = host_package_regex_by_target[t] %}
+        {% for pkg in host_raw_found_packages.keys() %}
+          {% if (pkg in host_expected_packages_by_target[t]) or (rx and (pkg is search(rx, ignorecase=True))) %}
             {% set _ = found.append(pkg) %}
           {% endif %}
         {% endfor %}
@@ -131,21 +162,48 @@
       {% endfor %}
       {{ res | to_json }}
 
-- name: Проверить бинарники на хосте для профилей без установленных пакетов (одним запуском)
+- name: Проверить бинарники на хосте для профилей без пакетов (только доверенные пути)
   ansible.builtin.shell:
     executable: /bin/sh
     cmd: |
+      is_trusted_exec() {
+        p="$1"
+        [ -n "$p" ] && [ -f "$p" ] && [ -x "$p" ] || return 1
+        real=$(readlink -f "$p" 2>/dev/null || printf '%s' "$p")
+        ok=0
+        for pref in $TRUSTED_PREFIXES; do
+          case "$real" in
+            "$pref"*) ok=1; break ;;
+          esac
+        done
+        [ "$ok" -eq 1 ] || return 1
+        uid=$(stat -c '%u' "$real" 2>/dev/null || printf '999')
+        [ "$uid" = "0" ] || return 1
+        mode=$(stat -c '%a' "$real" 2>/dev/null || printf '777')
+        go=$(printf '00%s' "$mode" | sed 's/.*\(..\)$/\1/')
+        case "$go" in
+          *[2367]*) return 1 ;;
+        esac
+        return 0
+      }
+
       {% for t in targets_without_packages %}
       {% set prof = software_audit_profiles[t] %}
       for bin_name in {{ prof.host_binaries | map('quote') | join(' ') }}; do
         bin_path=$(command -v "$bin_name" 2>/dev/null || true)
         if [ -n "$bin_path" ]; then
-          bin_ver=$(sh -c {{ prof.version_cmd | quote }} 2>/dev/null | tr '\r\n"|' '   ' | sed 's/^ *//; s/ *$//' | cut -c1-120 || true)
+          if [ "{{ '1' if (prof.version_cmd_safe_static | default(false) | bool) else '0' }}" = "1" ] || is_trusted_exec "$bin_path"; then
+            bin_ver=$(timeout 3 sh -c {{ prof.version_cmd | quote }} 2>/dev/null | tr '\r\n"|' '   ' | sed 's/^ *//; s/ *$//' | cut -c1-120 || true)
+          else
+            bin_ver="untrusted_path(exec_skipped)"
+          fi
           printf '%s|%s|%s\n' {{ t | quote }} "$bin_path" "${bin_ver:-unknown}"
           break
         fi
       done
       {% endfor %}
+  environment:
+    TRUSTED_PREFIXES: "{{ software_audit_trusted_bin_prefixes | join(' ') }}"
   register: host_bin_check
   changed_when: false
   failed_when: false
@@ -166,11 +224,161 @@
       {% endfor %}
       {{ res | to_json }}
 
-- name: Собрать общий список контейнеров на хосте (Docker, Podman, nerdctl)
+- name: Собрать прослушиваемые TCP-порты на хосте (ss с fallback на netstat)
   ansible.builtin.shell:
     executable: /bin/sh
     cmd: |
       {% raw %}
+      SUDO=""
+      if [ "$(id -u)" -ne 0 ] && sudo -n true 2>/dev/null; then
+        SUDO="sudo -n"
+      fi
+
+      if command -v ss >/dev/null 2>&1; then
+        $SUDO ss -lntp 2>/dev/null | awk '
+          $1 == "LISTEN" {
+            addr = $4
+            line = $0
+            if (index(line, "users:(") > 0) {
+              found_proc = 1
+              sub(/^.*users:\(/, "", line)
+              while (match(line, /"[^"]+"/)) {
+                pname = substr(line, RSTART + 1, RLENGTH - 2)
+                printf "%s|%s\n", pname, addr
+                line = substr(line, RSTART + RLENGTH)
+              }
+            } else {
+              no_proc = 1
+            }
+          }
+          END {
+            if (no_proc && !found_proc) {
+              print "__NO_PRIVS__|__NO_PRIVS__"
+            }
+          }
+        ' | sort -u
+      elif command -v netstat >/dev/null 2>&1; then
+        $SUDO netstat -lntp 2>/dev/null | awk '
+          $1 ~ /^tcp/ && $6 == "LISTEN" {
+            addr = $4
+            proc = $7
+            if (proc != "-" && index(proc, "/") > 0) {
+              found_proc = 1
+              sub(/^[0-9]+\//, "", proc)
+              sub(/:$/, "", proc)
+              printf "%s|%s\n", proc, addr
+            } else {
+              no_proc = 1
+            }
+          }
+          END {
+            if (no_proc && !found_proc) {
+              print "__NO_PRIVS__|__NO_PRIVS__"
+            }
+          }
+        ' | sort -u
+      fi
+      {% endraw %}
+  register: raw_host_ports_scan
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: software_audit_collect_ports | bool
+
+- name: Сопоставить прослушиваемые порты хоста с выбранными профилями
+  ansible.builtin.set_fact:
+    host_ports_priv_restricted: "{{ '__NO_PRIVS__|__NO_PRIVS__' in (raw_host_ports_scan.stdout_lines | default([])) }}"
+    host_ports_by_target: "{{ _ports_by_target | from_json }}"
+  vars:
+    _ports_by_target: >-
+      {% set res = {} %}
+      {% for t in software_audit_targets_list %}
+        {% set _ = res.update({t: []}) %}
+      {% endfor %}
+      {% for line in (raw_host_ports_scan.stdout_lines | default([])) %}
+        {% set p = line.split('|', 1) %}
+        {% if p | length == 2 and p[0] != '__NO_PRIVS__' %}
+          {% set proc_name = p[0] %}
+          {% set listen_addr = p[1] %}
+          {% for t in software_audit_targets_list %}
+            {% set pre = software_audit_profiles[t].process_regex | default('', true) %}
+            {% if pre and (proc_name is search(pre, ignorecase=True)) %}
+              {% if listen_addr not in res[t] %}
+                {% set _ = res.update({t: res[t] + [listen_addr]}) %}
+              {% endif %}
+            {% endif %}
+          {% endfor %}
+        {% endif %}
+      {% endfor %}
+      {{ res | to_json }}
+
+- name: Собрать общий список контейнеров и опубликованных портов (crictl, Docker, Podman, nerdctl)
+  ansible.builtin.shell:
+    executable: /bin/sh
+    cmd: |
+      {% raw %}
+      dump_crictl() {
+        use_sudo="$1"
+        prefix="$2"
+        py_bin=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
+        [ -n "$py_bin" ] || return 0
+
+        ep=""
+        if $prefix crictl ps -a -q >/dev/null 2>&1; then
+          ep=""
+        else
+          found_ep=""
+          for sock in $CRICTL_ENDPOINTS; do
+            if $prefix test -S "$sock" 2>/dev/null && $prefix crictl --runtime-endpoint "unix://${sock}" ps -a -q >/dev/null 2>&1; then
+              found_ep="unix://${sock}"
+              break
+            fi
+          done
+          [ -n "$found_ep" ] || return 0
+          ep="$found_ep"
+        fi
+
+        if [ -n "$ep" ]; then
+          json_out=$($prefix crictl --runtime-endpoint "$ep" ps -a -o json 2>/dev/null || true)
+        else
+          json_out=$($prefix crictl ps -a -o json 2>/dev/null || true)
+        fi
+        [ -n "$json_out" ] || return 0
+
+        printf '%s\n' "$json_out" | "$py_bin" -c '
+      import json, sys
+      try:
+          data = json.load(sys.stdin)
+      except Exception:
+          sys.exit(0)
+      use_sudo, ep = sys.argv[1], sys.argv[2]
+      def clean(v):
+          if v is None:
+              return ""
+          if sys.version_info[0] < 3 and isinstance(v, unicode):
+              v = v.encode("utf-8", "ignore")
+          else:
+              v = str(v)
+          return v.replace("\r", " ").replace("\n", " ").replace("\"", " ").replace("|", " ")
+      for c in data.get("containers") or []:
+          cid = c.get("id") or ""
+          if not cid:
+              continue
+          meta = c.get("metadata") or {}
+          labels = c.get("labels") or {}
+          ns = labels.get("io.kubernetes.pod.namespace") or ""
+          pod = labels.get("io.kubernetes.pod.name") or ""
+          cname = meta.get("name") or ""
+          full_name = "/".join([x for x in (ns, pod, cname) if x]) or cid[:12]
+          img = (c.get("image") or {}).get("image") or c.get("imageRef") or ""
+          st_raw = str(c.get("state") or "")
+          st = ("running (" + st_raw + ")") if "RUNNING" in st_raw.upper() else (st_raw or "unknown")
+          sys.stdout.write("%s|%s|%s|%s|%s|%s|%s|%s|%s\n" % (
+              "crictl", use_sudo, ep, clean(cid), clean(full_name), clean(img), clean(st), "", ""
+          ))
+      ' "$use_sudo" "$ep"
+      }
+
       dump_runtime() {
         rt="$1"
         use_sudo="$2"
@@ -178,86 +386,404 @@
         if ! $prefix "$rt" ps -a --format '{{.ID}}' >/dev/null 2>&1; then
           return 0
         fi
-        $prefix "$rt" ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}|{{.Command}}' 2>/dev/null | \
-        while IFS='|' read -r cid cname cimage cstatus ccmd; do
+        $prefix "$rt" ps -a --no-trunc --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}|{{.Ports}}|{{.Command}}' 2>/dev/null | \
+        while IFS='|' read -r cid cname cimage cstatus cports ccmd; do
           [ -n "$cid" ] || continue
           safe_name=$(printf '%s' "$cname" | tr '\r\n"|' '    ')
           safe_image=$(printf '%s' "$cimage" | tr '\r\n"|' '    ')
           safe_status=$(printf '%s' "$cstatus" | tr '\r\n"|' '    ')
-          safe_cmd=$(printf '%s' "$ccmd" | tr '\r\n' '  ')
-          printf '%s|%s|%s|%s|%s|%s|%s\n' "$rt" "$use_sudo" "$cid" "$safe_name" "$safe_image" "$safe_status" "$safe_cmd"
+          safe_ports=$(printf '%s' "$cports" | tr '\r\n"|' '    ' | sed 's/, /; /g')
+          safe_cmd=$(printf '%s' "$ccmd" | tr '\r\n|' '   ')
+          printf '%s|%s||%s|%s|%s|%s|%s|%s\n' "$rt" "$use_sudo" "$cid" "$safe_name" "$safe_image" "$safe_status" "$safe_ports" "$safe_cmd"
         done
       }
 
-      for rt in docker podman nerdctl; do
-        command -v "$rt" >/dev/null 2>&1 || continue
-        if [ "$(id -u)" -eq 0 ]; then
-          dump_runtime "$rt" "0" ""
-        elif sudo -n "$rt" ps -a --format '{{.ID}}' >/dev/null 2>&1; then
-          dump_runtime "$rt" "1" "sudo -n"
-          if [ "$rt" = "podman" ]; then
+      (
+        if [ "${COLLECT_CRICTL:-1}" = "1" ] && command -v crictl >/dev/null 2>&1; then
+          if [ "$(id -u)" -eq 0 ]; then
+            dump_crictl "0" ""
+          elif sudo -n true 2>/dev/null; then
+            dump_crictl "1" "sudo -n"
+          else
+            dump_crictl "0" ""
+          fi
+        fi
+
+        for rt in docker podman nerdctl; do
+          command -v "$rt" >/dev/null 2>&1 || continue
+          if [ "$(id -u)" -eq 0 ]; then
+            dump_runtime "$rt" "0" ""
+          elif sudo -n "$rt" ps -a --format '{{.ID}}' >/dev/null 2>&1; then
+            dump_runtime "$rt" "1" "sudo -n"
+            if [ "$rt" = "podman" ]; then
+              dump_runtime "$rt" "0" ""
+            fi
+          else
             dump_runtime "$rt" "0" ""
           fi
-        else
-          dump_runtime "$rt" "0" ""
-        fi
-      done | sort -u
+        done
+      ) | awk -F'|' 'NF >= 9 && !seen[$4]++'
       {% endraw %}
+  environment:
+    COLLECT_CRICTL: "{{ '1' if (software_audit_collect_crictl | bool) else '0' }}"
+    CRICTL_ENDPOINTS: "{{ software_audit_crictl_endpoints | join(' ') }}"
   register: raw_container_scan
   changed_when: false
   failed_when: false
   check_mode: false
 
-- name: Сопоставить контейнеры со всеми выбранными профилями
+- name: Сопоставить контейнеры с профилями и сформировать список кандидатов на глубокий поиск
   ansible.builtin.set_fact:
     matched_containers: "{{ _matched | from_json }}"
+    deep_container_candidates: "{{ _deep_candidates | from_json }}"
   vars:
+    _global_excl: "{{ software_audit_global_exclude_container_regex | default('', true) | string | trim }}"
     _matched: >-
       {% set res = [] %}
       {% for line in (raw_container_scan.stdout_lines | default([])) %}
-        {% set p = line.split('|', 6) %}
-        {% if p | length >= 7 %}
-          {% set haystack = p[3] ~ ' ' ~ p[4] ~ ' ' ~ p[6] %}
-          {% set is_run = (p[5] | lower is search('^(up|running)')) %}
-          {% for t in software_audit_targets_list %}
-            {% if haystack is search(software_audit_profiles[t].container_regex, ignorecase=True) %}
-              {% set _ = res.append({
-                'target': t,
-                'runtime': p[0],
-                'use_sudo': (p[1] == '1'),
-                'cid': p[2],
-                'id': p[2][:12],
-                'name': p[3],
-                'image': p[4],
-                'status': p[5],
-                'is_running': is_run
-              }) %}
-            {% endif %}
-          {% endfor %}
+        {% set p = line.split('|', 8) %}
+        {% if p | length >= 9 %}
+          {% set haystack = p[4] ~ ' ' ~ p[5] ~ ' ' ~ p[8] %}
+          {% set is_run = (p[6] | lower is search('^(up|running)')) %}
+          {% set global_excluded = (_global_excl | length > 0) and (haystack is search(_global_excl, ignorecase=True)) %}
+          {% if not global_excluded %}
+            {% for t in software_audit_targets_list %}
+              {% set prof = software_audit_profiles[t] %}
+              {% set prof_excl = prof.exclude_container_regex | default('', true) | string | trim %}
+              {% set is_match = haystack is search(prof.container_regex, ignorecase=True) %}
+              {% set is_excluded = (prof_excl | length > 0) and (haystack is search(prof_excl, ignorecase=True)) %}
+              {% if is_match and not is_excluded %}
+                {% set _ = res.append({
+                  'target': t,
+                  'runtime': p[0],
+                  'use_sudo': (p[1] == '1'),
+                  'endpoint': p[2],
+                  'cid': p[3],
+                  'id': p[3][:12],
+                  'name': p[4],
+                  'image': p[5],
+                  'status': p[6],
+                  'ports': p[7] | trim,
+                  'is_running': is_run
+                }) %}
+              {% endif %}
+            {% endfor %}
+          {% endif %}
+        {% endif %}
+      {% endfor %}
+      {{ res | to_json }}
+    _deep_candidates: >-
+      {% set res = [] %}
+      {% for line in (raw_container_scan.stdout_lines | default([])) %}
+        {% set p = line.split('|', 8) %}
+        {% if p | length >= 9 %}
+          {% set haystack = p[4] ~ ' ' ~ p[5] ~ ' ' ~ p[8] %}
+          {% set is_run = (p[6] | lower is search('^(up|running)')) %}
+          {% set global_excluded = (_global_excl | length > 0) and (haystack is search(_global_excl, ignorecase=True)) %}
+          {% if is_run and not global_excluded %}
+            {% for t in software_audit_targets_list %}
+              {% set prof = software_audit_profiles[t] %}
+              {% set has_deep = (prof.deep_container_cmd | default('', true) | trim | length > 0) or (prof.inspect_detect_env_keys | default([]) | length > 0) %}
+              {% if has_deep %}
+                {% set prof_excl = prof.exclude_container_regex | default('', true) | string | trim %}
+                {% set is_match = haystack is search(prof.container_regex, ignorecase=True) %}
+                {% set is_excluded = (prof_excl | length > 0) and (haystack is search(prof_excl, ignorecase=True)) %}
+                {% if (not is_match) and (not is_excluded) %}
+                  {% set _ = res.append({
+                    'target': t,
+                    'runtime': p[0],
+                    'use_sudo': (p[1] == '1'),
+                    'endpoint': p[2],
+                    'cid': p[3],
+                    'id': p[3][:12],
+                    'name': p[4],
+                    'image': p[5],
+                    'status': p[6],
+                    'ports': p[7] | trim
+                  }) %}
+                {% endif %}
+              {% endif %}
+            {% endfor %}
+          {% endif %}
         {% endif %}
       {% endfor %}
       {{ res | to_json }}
 
-- name: Отобрать запущенные совпавшие контейнеры для проверки версий
+- name: Сформировать задания для чтения метаданных контейнеров (inspect)
   ansible.builtin.set_fact:
-    running_matched_containers: "{{ matched_containers | selectattr('is_running') | list }}"
+    inspect_request_items: "{{ _inspect_items | from_json }}"
+  vars:
+    _inspect_items: >-
+      {% set res = [] %}
+      {% for c in matched_containers %}
+        {% if software_audit_profiles[c.target].inspect_env_keys | default([]) | length > 0 %}
+          {% set _ = res.append({
+            'mode': 'matched',
+            'target': c.target,
+            'runtime': c.runtime,
+            'use_sudo': c.use_sudo,
+            'endpoint': c.endpoint,
+            'cid': c.cid
+          }) %}
+        {% endif %}
+      {% endfor %}
+      {% if software_audit_deep_container_scan | bool %}
+        {% for c in deep_container_candidates %}
+          {% if software_audit_profiles[c.target].inspect_detect_env_keys | default([]) | length > 0 %}
+            {% set _ = res.append({
+              'mode': 'deep',
+              'target': c.target,
+              'runtime': c.runtime,
+              'use_sudo': c.use_sudo,
+              'endpoint': c.endpoint,
+              'cid': c.cid
+            }) %}
+          {% endif %}
+        {% endfor %}
+      {% endif %}
+      {{ res | to_json }}
 
-- name: Получить версии внутри найденных запущенных контейнеров (одним запуском)
+- name: Прочитать версии из метаданных контейнеров (inspect без exec, только whitelist ENV)
   ansible.builtin.shell:
     executable: /bin/sh
     cmd: |
-      {% for c in running_matched_containers %}
+      {% raw %}
+      py_bin=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
+      [ -n "$py_bin" ] || exit 0
+      "$py_bin" -c '
+      import json, os, subprocess, sys
+
+      items = json.loads(os.environ.get("INSPECT_ITEMS_JSON", "[]"))
+      keys_map = json.loads(os.environ.get("INSPECT_KEYS_JSON", "{}"))
+      if not items:
+          sys.exit(0)
+
+      def clean(v):
+          if v is None:
+              return ""
+          if sys.version_info[0] < 3 and isinstance(v, unicode):
+              v = v.encode("utf-8", "ignore")
+          else:
+              v = str(v)
+          return v.replace("\r", " ").replace("\n", " ").replace("\"", " ").replace("|", " ").strip()[:120]
+
+      def parse_env_list(env_list):
+          d = {}
+          for entry in env_list or []:
+              if isinstance(entry, dict):
+                  k = entry.get("key")
+                  if k:
+                      d[clean(k)] = clean(entry.get("value"))
+              elif not isinstance(entry, dict) and "=" in entry:
+                  k, v = entry.split("=", 1)
+                  d[clean(k)] = clean(v)
+          return d
+
+      uniq = {}
+      for it in items:
+          ukey = (it["runtime"], bool(it["use_sudo"]), it.get("endpoint") or "", it["cid"])
+          uniq.setdefault(ukey, []).append(it)
+
+      meta_by_key = {}
+
+      # 1) crictl inspect
+      for ukey in list(uniq.keys()):
+          rt, use_sudo, ep, cid = ukey
+          if rt != "crictl":
+              continue
+          cmd = ["timeout", "5"]
+          if use_sudo:
+              cmd += ["sudo", "-n"]
+          cmd += ["crictl"]
+          if ep:
+              cmd += ["--runtime-endpoint", ep]
+          cmd += ["inspect", cid]
+          try:
+              p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              out, _ = p.communicate()
+              if p.returncode != 0 or not out:
+                  continue
+              out = out.decode("utf-8", "ignore") if hasattr(out, "decode") else out
+              data = json.loads(out)
+              info = data.get("info") or {}
+              cfg = info.get("config") or {}
+              rproc = (info.get("runtimeSpec") or {}).get("process") or {}
+              envs = parse_env_list(rproc.get("env"))
+              envs.update(parse_env_list(cfg.get("envs")))
+              meta_by_key[ukey] = envs
+          except Exception:
+              continue
+
+      # 2) docker / podman / nerdctl inspect (батчами по 30 контейнеров)
+      groups = {}
+      for ukey in list(uniq.keys()):
+          rt, use_sudo, ep, cid = ukey
+          if rt == "crictl":
+              continue
+          groups.setdefault((rt, use_sudo, ep), []).append(cid)
+
+      for (rt, use_sudo, ep), cids in groups.items():
+          for i in range(0, len(cids), 30):
+              chunk = cids[i:i+30]
+              cmd = ["timeout", "10"]
+              if use_sudo:
+                  cmd += ["sudo", "-n"]
+              cmd += [rt, "inspect"] + chunk
+              try:
+                  p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                  out, _ = p.communicate()
+                  if p.returncode != 0 or not out:
+                      continue
+                  out = out.decode("utf-8", "ignore") if hasattr(out, "decode") else out
+                  arr = json.loads(out)
+                  if isinstance(arr, dict):
+                      arr = [arr]
+                  by_short = {}
+                  for obj in arr or []:
+                      oid = str(obj.get("Id") or "")
+                      if not oid:
+                          continue
+                      cfg = obj.get("Config") or {}
+                      by_short[oid[:12]] = parse_env_list(cfg.get("Env"))
+                  for cid in chunk:
+                      if cid[:12] in by_short:
+                          meta_by_key[(rt, use_sudo, ep, cid)] = by_short[cid[:12]]
+              except Exception:
+                  continue
+
+      for ukey, reqs in uniq.items():
+          rt, use_sudo, ep, cid = ukey
+          envs = meta_by_key.get(ukey)
+          if not envs:
+              continue
+          for it in reqs:
+              t = it["target"]
+              mode = it["mode"]
+              tk = keys_map.get(t) or {}
+              search_keys = tk.get("ver_keys" if mode == "matched" else "detect_keys") or []
+              for k in search_keys:
+                  v = envs.get(k, "")
+                  if v:
+                      if mode == "matched":
+                          sys.stdout.write("VER|%s|%s|%s|env:%s=%s\n" % (t, rt, cid, clean(k), v))
+                      else:
+                          sys.stdout.write("DEEP|%s|%s|%s|env:%s=%s|inspect_env=%s\n" % (t, rt, cid, clean(k), v, clean(k)))
+                      break
+      '
+      {% endraw %}
+  environment:
+    INSPECT_ITEMS_JSON: "{{ inspect_request_items | to_json }}"
+    INSPECT_KEYS_JSON: "{{ _keys_json }}"
+  vars:
+    _keys_json: >-
+      {% set res = {} %}
+      {% for t in software_audit_targets_list %}
+        {% set prof = software_audit_profiles[t] %}
+        {% set _ = res.update({
+          t: {
+            'ver_keys': prof.inspect_env_keys | default([]),
+            'detect_keys': prof.inspect_detect_env_keys | default([])
+          }
+        }) %}
+      {% endfor %}
+      {{ res | to_json }}
+  register: container_inspect_scan
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - software_audit_container_inspect | bool
+    - inspect_request_items | length > 0
+
+- name: Разобрать версии и находки из inspect
+  ansible.builtin.set_fact:
+    inspect_ver_map: "{{ _ver_map | from_json }}"
+    inspect_deep_map: "{{ _deep_map | from_json }}"
+  vars:
+    _ver_map: >-
+      {% set res = {} %}
+      {% for line in (container_inspect_scan.stdout_lines | default([])) %}
+        {% set p = line.split('|', 4) %}
+        {% if p | length == 5 and p[0] == 'VER' and p[4] %}
+          {% set _ = res.update({(p[1] ~ '|' ~ p[2] ~ '|' ~ p[3]): p[4]}) %}
+        {% endif %}
+      {% endfor %}
+      {{ res | to_json }}
+    _deep_map: >-
+      {% set res = {} %}
+      {% for line in (container_inspect_scan.stdout_lines | default([])) %}
+        {% set p = line.split('|', 5) %}
+        {% if p | length == 6 and p[0] == 'DEEP' and p[4] %}
+          {% set _ = res.update({(p[1] ~ '|' ~ p[2] ~ '|' ~ p[3]): {'version': p[4], 'extra_detail': p[5]}}) %}
+        {% endif %}
+      {% endfor %}
+      {{ res | to_json }}
+
+- name: Отобрать контейнеры, для которых версия не найдена через inspect
+  ansible.builtin.set_fact:
+    running_matched_need_exec: "{{ _need_exec | from_json }}"
+    deep_candidates_need_exec: "{{ _deep_need_exec | from_json }}"
+  vars:
+    _need_exec: >-
+      {% set res = [] %}
+      {% for c in matched_containers %}
+        {% set ckey = c.target ~ '|' ~ c.runtime ~ '|' ~ c.cid %}
+        {% if c.is_running and (ckey not in inspect_ver_map) %}
+          {% set _ = res.append(c) %}
+        {% endif %}
+      {% endfor %}
+      {{ res | to_json }}
+    _deep_need_exec: >-
+      {% set res = [] %}
+      {% for c in deep_container_candidates %}
+        {% set ckey = c.target ~ '|' ~ c.runtime ~ '|' ~ c.cid %}
+        {% set has_cmd = software_audit_profiles[c.target].deep_container_cmd | default('', true) | trim | length > 0 %}
+        {% if has_cmd and (ckey not in inspect_deep_map) %}
+          {% set _ = res.append(c) %}
+        {% endif %}
+      {% endfor %}
+      {{ res | to_json }}
+
+- name: Получить версии внутри оставшихся запущенных контейнеров (без запуска JVM)
+  ansible.builtin.shell:
+    executable: /bin/sh
+    cmd: |
+      {% for c in running_matched_need_exec %}
       {% set prof = software_audit_profiles[c.target] %}
-      cver=$(timeout 3 {{ 'sudo -n ' if c.use_sudo else '' }}{{ c.runtime | quote }} exec {{ c.cid | quote }} sh -c {{ prof.version_cmd | quote }} 2>/dev/null | tr '\r\n"|' '   ' | sed 's/^ *//; s/ *$//' | cut -c1-120 || true)
+      {% set rt_cmd = ('sudo -n ' if c.use_sudo else '') ~ (c.runtime | quote) ~ ((' --runtime-endpoint ' ~ (c.endpoint | quote)) if c.endpoint else '') %}
+      cver=$(timeout 3 {{ rt_cmd }} exec {{ c.cid | quote }} sh -c {{ prof.version_cmd | quote }} 2>/dev/null | tr '\r\n"|' '   ' | sed 's/^ *//; s/ *$//' | cut -c1-120 || true)
       printf '%s|%s|%s|%s\n' {{ c.target | quote }} {{ c.runtime | quote }} {{ c.cid | quote }} "$cver"
       {% endfor %}
   register: container_versions_scan
   changed_when: false
   failed_when: false
   check_mode: false
-  when: running_matched_containers | length > 0
+  when: running_matched_need_exec | length > 0
 
-- name: Определить профили с дополнительной проверкой процессов и встроенного ПО
+- name: Глубокий поиск ПО внутри остальных запущенных контейнеров (без запуска JVM)
+  ansible.builtin.shell:
+    executable: /bin/sh
+    cmd: |
+      {% for c in deep_candidates_need_exec %}
+      {% set prof = software_audit_profiles[c.target] %}
+      {% set rt_cmd = ('sudo -n ' if c.use_sudo else '') ~ (c.runtime | quote) ~ ((' --runtime-endpoint ' ~ (c.endpoint | quote)) if c.endpoint else '') %}
+      timeout 5 {{ rt_cmd }} exec {{ c.cid | quote }} sh -c {{ prof.deep_container_cmd | quote }} 2>/dev/null | head -n 5 | \
+      while IFS= read -r dline; do
+        [ -n "$dline" ] || continue
+        dver=$(printf '%s' "$dline" | cut -d'|' -f1 | tr '\r\n"|' '    ' | sed 's/^ *//; s/ *$//' | cut -c1-120)
+        ddet=$(printf '%s' "$dline" | cut -d'|' -f2- | tr '\r\n"|' '    ' | sed 's/^ *//; s/ *$//' | cut -c1-160)
+        printf '%s|%s|%s|%s|%s\n' {{ c.target | quote }} {{ c.runtime | quote }} {{ c.cid | quote }} "${dver:-found}" "$ddet"
+      done
+      {% endfor %}
+  register: deep_container_scan
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - software_audit_deep_container_scan | bool
+    - deep_candidates_need_exec | length > 0
+
+- name: Определить профили с дополнительной проверкой процессов, модулей и ФС
   ansible.builtin.set_fact:
     targets_with_extra_cmd: "{{ _extra_targets | from_json }}"
   vars:
@@ -270,10 +796,11 @@
       {% endfor %}
       {{ res | to_json }}
 
-- name: Выполнить дополнительную проверку процессов и встроенного ПО (например, Tomcat в Java)
+- name: Выполнить безопасную проверку процессов, модулей и ФС хоста (Tomcat, PHP, Java)
   ansible.builtin.shell:
     executable: /bin/sh
     cmd: |
+      (
       {% for t in targets_with_extra_cmd %}
       (
       {{ software_audit_profiles[t].extra_host_cmd }}
@@ -281,6 +808,12 @@
         [ -n "$line" ] && printf '%s|%s\n' {{ t | quote }} "$line"
       done
       {% endfor %}
+      ) | awk '!seen[$0]++'
+  environment:
+    DEEP_FS_SCAN: "{{ '1' if (software_audit_deep_fs_scan | bool) else '0' }}"
+    FS_ROOTS: "{{ software_audit_fs_roots | join(' ') }}"
+    FS_MAXDEPTH: "{{ software_audit_fs_maxdepth | string }}"
+    TRUSTED_PREFIXES: "{{ software_audit_trusted_bin_prefixes | join(' ') }}"
   register: extra_host_scan
   changed_when: false
   failed_when: false
@@ -293,10 +826,60 @@
   vars:
     _audit_results: >-
       {% set ver_map = {} %}
+      {% for k, v in (inspect_ver_map | default({})).items() %}
+        {% set _ = ver_map.update({k: v}) %}
+      {% endfor %}
       {% for line in (container_versions_scan.stdout_lines | default([])) %}
         {% set p = line.split('|', 3) %}
         {% if p | length == 4 and p[3] %}
           {% set _ = ver_map.update({(p[0] ~ '|' ~ p[1] ~ '|' ~ p[2]): p[3]}) %}
+        {% endif %}
+      {% endfor %}
+      {% set deep_meta = {} %}
+      {% for c in deep_container_candidates %}
+        {% set _ = deep_meta.update({(c.target ~ '|' ~ c.runtime ~ '|' ~ c.cid): c}) %}
+      {% endfor %}
+      {% set deep_hits = {} %}
+      {% for dkey, dinfo in (inspect_deep_map | default({})).items() %}
+        {% if dkey in deep_meta %}
+          {% set c = deep_meta[dkey] %}
+          {% set cur = deep_hits.get(c.target, []) %}
+          {% set _ = deep_hits.update({
+            c.target: cur + [{
+              'runtime': c.runtime,
+              'id': c.id,
+              'name': c.name,
+              'image': c.image,
+              'status': c.status,
+              'version': dinfo.version,
+              'ports': c.ports,
+              'detect': 'inspect_env',
+              'extra_detail': dinfo.extra_detail
+            }]
+          }) %}
+        {% endif %}
+      {% endfor %}
+      {% for line in (deep_container_scan.stdout_lines | default([])) %}
+        {% set p = line.split('|', 4) %}
+        {% if p | length >= 5 %}
+          {% set dkey = p[0] ~ '|' ~ p[1] ~ '|' ~ p[2] %}
+          {% if dkey in deep_meta %}
+            {% set c = deep_meta[dkey] %}
+            {% set cur = deep_hits.get(p[0], []) %}
+            {% set _ = deep_hits.update({
+              p[0]: cur + [{
+                'runtime': c.runtime,
+                'id': c.id,
+                'name': c.name,
+                'image': c.image,
+                'status': c.status,
+                'version': p[3],
+                'ports': c.ports,
+                'detect': 'deep_scan',
+                'extra_detail': p[4]
+              }]
+            }) %}
+          {% endif %}
         {% endif %}
       {% endfor %}
       {% set extra_by_target = {} %}
@@ -323,6 +906,7 @@
           {% if c.target == t %}
             {% set ckey = c.target ~ '|' ~ c.runtime ~ '|' ~ c.cid %}
             {% set cver = ver_map.get(ckey, '') %}
+            {% set cdet = 'inspect_env' if (ckey in (inspect_ver_map | default({}))) else 'regex' %}
             {% if not cver %}
               {% set img_last = c.image.split('/')[-1] %}
               {% set cver = ('image:' ~ img_last.split(':')[-1]) if (':' in img_last) else 'image:untagged' %}
@@ -334,9 +918,14 @@
               'image': c.image,
               'status': c.status,
               'version': cver,
-              'ports': c.ports
+              'ports': c.ports,
+              'detect': cdet,
+              'extra_detail': ''
             }) %}
           {% endif %}
+        {% endfor %}
+        {% for dc in deep_hits.get(t, []) %}
+          {% set _ = t_containers.append(dc) %}
         {% endfor %}
         {% set _ = res.update({
           t: {
@@ -351,54 +940,11 @@
       {% endfor %}
       {{ res | to_json }}
 
-- name: Собрать итоговые результаты аудита хоста по всем выбранным профилям
-  ansible.builtin.set_fact:
-    host_audit_results: "{{ _audit_results | from_json }}"
-  vars:
-    _audit_results: >-
-      {% set ver_map = {} %}
-      {% for line in (container_versions_scan.stdout_lines | default([])) %}
-        {% set p = line.split('|', 3) %}
-        {% if p | length == 4 and p[3] %}
-          {% set _ = ver_map.update({(p[0] ~ '|' ~ p[1] ~ '|' ~ p[2]): p[3]}) %}
-        {% endif %}
-      {% endfor %}
-      {% set res = {} %}
-      {% for t in software_audit_targets_list %}
-        {% set t_containers = [] %}
-        {% for c in matched_containers %}
-          {% if c.target == t %}
-            {% set ckey = c.target ~ '|' ~ c.runtime ~ '|' ~ c.cid %}
-            {% set cver = ver_map.get(ckey, '') %}
-            {% if not cver %}
-              {% set img_last = c.image.split('/')[-1] %}
-              {% set cver = ('image:' ~ img_last.split(':')[-1]) if (':' in img_last) else 'image:untagged' %}
-            {% endif %}
-            {% set _ = t_containers.append({
-              'runtime': c.runtime,
-              'id': c.id,
-              'name': c.name,
-              'image': c.image,
-              'status': c.status,
-              'version': cver
-            }) %}
-          {% endif %}
-        {% endfor %}
-        {% set _ = res.update({
-          t: {
-            'expected_packages': host_expected_packages_by_target[t],
-            'packages': host_found_packages_by_target[t],
-            'unmanaged_binary': host_unmanaged_binaries_by_target.get(t, {}),
-            'containers': t_containers
-          }
-        }) %}
-      {% endfor %}
-      {{ res | to_json }}
-
 - name: Вывод результатов проверки на экран по хосту
   ansible.builtin.debug:
     msg:
       host: "{{ inventory_hostname }}"
       os: "{{ ansible_facts.distribution | default('Unknown') }} {{ ansible_facts.distribution_version | default('') }}"
       targets: "{{ software_audit_targets_list }}"
+      ports_priv_restricted: "{{ host_ports_priv_restricted | default(false) }}"
       results: "{{ host_audit_results }}"
