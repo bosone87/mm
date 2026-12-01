@@ -1,4 +1,13 @@
-{%- macro q(val) -%}"{{ val | default('', true) | string | replace('"', '""') }}"{%- endmacro -%}
+{%- macro q(val) -%}
+{%- set s = val | default('', true) | string | replace('\r', ' ') | replace('\n', ' ') -%}
+{%- set s_lead = s | trim -%}
+{%- if (s | length > 0 and s[0] in ['=', '+', '-', '@', '\t']) or (s_lead | length > 0 and s_lead[0] in ['=', '+', '-', '@']) -%}
+{%- set s_safe = "'" ~ s -%}
+{%- else -%}
+{%- set s_safe = s -%}
+{%- endif -%}
+"{{ s_safe | replace('"', '""') }}"
+{%- endmacro -%}
 {%- set sep = software_audit_csv_sep -%}
 {%- if software_audit_csv_bom | bool %}{{ '\ufeff' }}{% endif -%}
 host{{ sep }}os{{ sep }}pkg_mgr{{ sep }}target{{ sep }}scope{{ sep }}source_or_runtime{{ sep }}name{{ sep }}status{{ sep }}version{{ sep }}ports{{ sep }}details
@@ -23,10 +32,12 @@ host{{ sep }}os{{ sep }}pkg_mgr{{ sep }}target{{ sep }}scope{{ sep }}source_or_r
 {{ q(h) }}{{ sep }}{{ q(os_name) }}{{ sep }}{{ q(pm) }}{{ sep }}{{ q(t) }}{{ sep }}{{ q('host') }}{{ sep }}{{ q(src) }}{{ sep }}{{ q(res.expected_packages | join(' / ')) }}{{ sep }}{{ q('missing') }}{{ sep }}{{ q('') }}{{ sep }}{{ q(res.host_ports | join('; ')) }}{{ sep }}{{ q('') }}
 {% endif -%}
 {% for ef in extra_list -%}
-{{ q(h) }}{{ sep }}{{ q(os_name) }}{{ sep }}{{ q(pm) }}{{ sep }}{{ q(t) }}{{ sep }}{{ q('host_process') }}{{ sep }}{{ q(ef.source) }}{{ sep }}{{ q(ef.name) }}{{ sep }}{{ q(ef.status) }}{{ sep }}{{ q(ef.version) }}{{ sep }}{{ q(ef.ports) }}{{ sep }}{{ q(ef.details) }}
+{% set ef_scope = 'host_fs' if (ef.source is search('^(fs_|php_binary|apache_mod_php|java_binary)')) else 'host_process' -%}
+{{ q(h) }}{{ sep }}{{ q(os_name) }}{{ sep }}{{ q(pm) }}{{ sep }}{{ q(t) }}{{ sep }}{{ q(ef_scope) }}{{ sep }}{{ q(ef.source) }}{{ sep }}{{ q(ef.name) }}{{ sep }}{{ q(ef.status) }}{{ sep }}{{ q(ef.version) }}{{ sep }}{{ q(ef.ports) }}{{ sep }}{{ q(ef.details) }}
 {% endfor -%}
 {% for c in res.containers -%}
-{{ q(h) }}{{ sep }}{{ q(os_name) }}{{ sep }}{{ q(pm) }}{{ sep }}{{ q(t) }}{{ sep }}{{ q('container') }}{{ sep }}{{ q(c.runtime) }}{{ sep }}{{ q(c.name) }}{{ sep }}{{ q(c.status) }}{{ sep }}{{ q(c.version) }}{{ sep }}{{ q(c.ports) }}{{ sep }}{{ q('id=' ~ c.id ~ '; image=' ~ c.image) }}
+{% set c_det = 'id=' ~ c.id ~ '; image=' ~ c.image ~ (('; detect=' ~ c.detect) if c.detect | default('') in ['deep_scan', 'inspect_env'] else '') ~ (('; ' ~ c.extra_detail) if c.extra_detail | default('') else '') -%}
+{{ q(h) }}{{ sep }}{{ q(os_name) }}{{ sep }}{{ q(pm) }}{{ sep }}{{ q(t) }}{{ sep }}{{ q('container') }}{{ sep }}{{ q(c.runtime) }}{{ sep }}{{ q(c.name) }}{{ sep }}{{ q(c.status) }}{{ sep }}{{ q(c.version) }}{{ sep }}{{ q(c.ports) }}{{ sep }}{{ q(c_det) }}
 {% endfor -%}
 {% endfor -%}
 {% else -%}
