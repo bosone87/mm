@@ -257,6 +257,100 @@
   check_mode: false
   when: running_matched_containers | length > 0
 
+- name: Определить профили с дополнительной проверкой процессов и встроенного ПО
+  ansible.builtin.set_fact:
+    targets_with_extra_cmd: "{{ _extra_targets | from_json }}"
+  vars:
+    _extra_targets: >-
+      {% set res = [] %}
+      {% for t in software_audit_targets_list %}
+        {% if software_audit_profiles[t].extra_host_cmd | default('', true) | trim | length > 0 %}
+          {% set _ = res.append(t) %}
+        {% endif %}
+      {% endfor %}
+      {{ res | to_json }}
+
+- name: Выполнить дополнительную проверку процессов и встроенного ПО (например, Tomcat в Java)
+  ansible.builtin.shell:
+    executable: /bin/sh
+    cmd: |
+      {% for t in targets_with_extra_cmd %}
+      (
+      {{ software_audit_profiles[t].extra_host_cmd }}
+      ) | while IFS= read -r line; do
+        [ -n "$line" ] && printf '%s|%s\n' {{ t | quote }} "$line"
+      done
+      {% endfor %}
+  register: extra_host_scan
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: targets_with_extra_cmd | length > 0
+
+- name: Собрать итоговые результаты аудита хоста по всем выбранным профилям
+  ansible.builtin.set_fact:
+    host_audit_results: "{{ _audit_results | from_json }}"
+  vars:
+    _audit_results: >-
+      {% set ver_map = {} %}
+      {% for line in (container_versions_scan.stdout_lines | default([])) %}
+        {% set p = line.split('|', 3) %}
+        {% if p | length == 4 and p[3] %}
+          {% set _ = ver_map.update({(p[0] ~ '|' ~ p[1] ~ '|' ~ p[2]): p[3]}) %}
+        {% endif %}
+      {% endfor %}
+      {% set extra_by_target = {} %}
+      {% for line in (extra_host_scan.stdout_lines | default([])) %}
+        {% set p = line.split('|', 6) %}
+        {% if p | length >= 7 %}
+          {% set cur = extra_by_target.get(p[0], []) %}
+          {% set _ = extra_by_target.update({
+            p[0]: cur + [{
+              'source': p[1],
+              'name': p[2],
+              'status': p[3],
+              'version': p[4],
+              'ports': p[5],
+              'details': p[6]
+            }]
+          }) %}
+        {% endif %}
+      {% endfor %}
+      {% set res = {} %}
+      {% for t in software_audit_targets_list %}
+        {% set t_containers = [] %}
+        {% for c in matched_containers %}
+          {% if c.target == t %}
+            {% set ckey = c.target ~ '|' ~ c.runtime ~ '|' ~ c.cid %}
+            {% set cver = ver_map.get(ckey, '') %}
+            {% if not cver %}
+              {% set img_last = c.image.split('/')[-1] %}
+              {% set cver = ('image:' ~ img_last.split(':')[-1]) if (':' in img_last) else 'image:untagged' %}
+            {% endif %}
+            {% set _ = t_containers.append({
+              'runtime': c.runtime,
+              'id': c.id,
+              'name': c.name,
+              'image': c.image,
+              'status': c.status,
+              'version': cver,
+              'ports': c.ports
+            }) %}
+          {% endif %}
+        {% endfor %}
+        {% set _ = res.update({
+          t: {
+            'expected_packages': host_expected_packages_by_target[t],
+            'packages': host_found_packages_by_target[t],
+            'unmanaged_binary': host_unmanaged_binaries_by_target.get(t, {}),
+            'extra_findings': extra_by_target.get(t, []),
+            'host_ports': host_ports_by_target.get(t, []),
+            'containers': t_containers
+          }
+        }) %}
+      {% endfor %}
+      {{ res | to_json }}
+
 - name: Собрать итоговые результаты аудита хоста по всем выбранным профилям
   ansible.builtin.set_fact:
     host_audit_results: "{{ _audit_results | from_json }}"
