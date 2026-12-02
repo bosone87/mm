@@ -1,0 +1,449 @@
+---
+- name: Проверка флагов AVX-512 VBMI и условий эксплуатации CVE-2026-114938 на каждом хосте
+  hosts: "{{ hosts | default('', true) | string | replace(';', ',') | split(',') | map('trim') | reject('equalto', '') | list }}"
+  strategy: free
+  gather_facts: true
+  gather_subset:
+    - "!all"
+    - "!min"
+    - "distribution"
+
+  vars:
+    cve_id: "CVE-2026-114938"
+    cve_java_8_max_update: 511
+    cve_java_17_min_version: "17.0.6"
+    cve_java_max_versions:
+      "17": "17.0.21.0.3"
+      "21": "21.0.13.0.3"
+      "25": "25.0.5.0.3"
+      "27": "27.0.1.0.3"
+    cve_graalvm_ee_21_3_max: "21.3.20.0.3"
+
+  tasks:
+    - name: Проверить архитектуру и наличие 4 требуемых флагов CPU (avx512f, avx512bw, avx512vbmi, bmi2)
+      ansible.builtin.shell:
+        executable: /bin/sh
+        cmd: |
+          {% raw %}
+          arch=$(uname -m 2>/dev/null || echo "unknown")
+          if [ "$arch" != "x86_64" ]; then
+            printf 'NO|NO|NO|NO|NO|%s|non_x86_64\n' "$arch"
+            exit 0
+          fi
+          awk -v arch="$arch" '
+            /^model name/ && !m { sub(/^.*: */, ""); gsub(/[|"\r\n]/, " "); m=$0 }
+            /^flags/ && !f {
+              f=1
+              has_f = ($0 ~ /(^| )avx512f( |$)/) ? "YES" : "NO"
+              has_bw = ($0 ~ /(^| )avx512bw( |$)/) ? "YES" : "NO"
+              has_vbmi = ($0 ~ /(^| )avx512vbmi( |$)/) ? "YES" : "NO"
+              has_bmi2 = ($0 ~ /(^| )bmi2( |$)/) ? "YES" : "NO"
+              ok = (has_f == "YES" && has_bw == "YES" && has_vbmi == "YES" && has_bmi2 == "YES") ? "YES" : "NO"
+              printf "%s|%s|%s|%s|%s|%s|%s\n", has_f, has_bw, has_vbmi, has_bmi2, ok, arch, (m ? m : "unknown")
+              exit
+            }
+          ' /proc/cpuinfo
+          {% endraw %}
+      register: cpu_flags_scan
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Сохранить результаты проверки CPU
+      ansible.builtin.set_fact:
+        cpu_check:
+          avx512f: "{{ _p[0] if (_p | length >= 7) else 'UNKNOWN' }}"
+          avx512bw: "{{ _p[1] if (_p | length >= 7) else 'UNKNOWN' }}"
+          avx512vbmi: "{{ _p[2] if (_p | length >= 7) else 'UNKNOWN' }}"
+          bmi2: "{{ _p[3] if (_p | length >= 7) else 'UNKNOWN' }}"
+          cpu_condition_met: "{{ _p[4] if (_p | length >= 7 and _p[4] in ['YES', 'NO']) else 'UNKNOWN' }}"
+          arch: "{{ _p[5] if (_p | length >= 7) else 'unknown' }}"
+          model: "{{ _p[6] if (_p | length >= 7) else 'unknown' }}"
+      vars:
+        _line: "{{ (cpu_flags_scan.stdout_lines | default(['']))[0] | default('') }}"
+        _p: "{{ _line.split('|', 6) }}"
+
+    - name: Проверить условия эксплуатации по активным JVM-процессам (версия, флаги смягчения, сеть — без exec)
+      ansible.builtin.shell:
+        executable: /bin/sh
+        cmd: |
+          {% raw %}
+          SUDO=""
+          PRIV_OK=0
+          if [ "$(id -u)" -eq 0 ]; then
+            PRIV_OK=1
+          elif sudo -n true 2>/dev/null; then
+            SUDO="sudo -n"
+            PRIV_OK=1
+          fi
+
+          SS_OUT=""
+          NETSTAT_OUT=""
+          SOCK_TOOL="none"
+          SOCK_NO_PRIVS=0
+          if command -v ss >/dev/null 2>&1; then
+            SOCK_TOOL="ss"
+            SS_OUT=$($SUDO ss -lntp 2>/dev/null || true)
+            if printf '%s\n' "$SS_OUT" | awk '$1=="LISTEN" { has_l=1; if (index($0, "users:(") > 0) has_u=1 } END { exit (has_l && !has_u) ? 0 : 1 }'; then
+              SOCK_NO_PRIVS=1
+            fi
+          elif command -v netstat >/dev/null 2>&1; then
+            SOCK_TOOL="netstat"
+            NETSTAT_OUT=$($SUDO netstat -lntp 2>/dev/null || true)
+            if printf '%s\n' "$NETSTAT_OUT" | awk '$1 ~ /^tcp/ && $6=="LISTEN" { has_l=1; if (index($7, "/") > 0) has_u=1 } END { exit (has_l && !has_u) ? 0 : 1 }'; then
+              SOCK_NO_PRIVS=1
+            fi
+          fi
+
+          extract_jvm_mitigation() {
+            awk '
+              {
+                for (i = 1; i <= NF; i++) {
+                  if ($i == "-XX:-UseBASE64Intrinsics") b64 = "-XX:-UseBASE64Intrinsics"
+                  else if ($i == "-XX:+UseBASE64Intrinsics") b64 = ""
+                  else if ($i ~ /^-XX:UseAVX=[0-2]$/) avx = $i
+                  else if ($i ~ /^-XX:UseAVX=[3-9]/) avx = ""
+                }
+              }
+              END {
+                if (b64 != "" && avx != "") print b64 "; " avx
+                else if (b64 != "") print b64
+                else if (avx != "") print avx
+              }
+            '
+          }
+
+          classify_ports() {
+            ports_str="$1"
+            scope="$2"
+            if [ -n "$ports_str" ]; then
+              if printf '%s\n' "$ports_str" | tr ';' '\n' | sed 's/^ *//; s/ *$//' | awk '
+                NF {
+                  if ($0 !~ /^(127\.|\[::1\]:|::1:|\[::ffff:127\.)/) { ext=1; exit }
+                }
+                END { exit ext ? 0 : 1 }
+              '; then
+                printf 'EXTERNAL'
+              else
+                printf 'LOOPBACK_ONLY'
+              fi
+            elif [ "$scope" = "container" ]; then
+              printf 'CONTAINER_NETNS'
+            elif [ "$SOCK_NO_PRIVS" -eq 1 ]; then
+              printf 'UNKNOWN_NO_ROOT'
+            else
+              printf 'NO_LISTEN_PORT'
+            fi
+          }
+
+          ps -eo pid=,comm=,args= 2>/dev/null | while read -r pid comm args; do
+            case "$comm $args" in
+              *java*|*graal*) ;;
+              *) continue ;;
+            esac
+
+            read_ok=1
+            exe_raw=$($SUDO readlink "/proc/${pid}/exe" 2>/dev/null || true)
+            exe_clean=$(printf '%s' "$exe_raw" | sed 's/ (deleted)$//')
+            if [ -n "$exe_clean" ]; then
+              ebase=$(basename "$exe_clean")
+              case "$ebase" in
+                java|java[0-9]*) ;;
+                *) continue ;;
+              esac
+            else
+              case "$comm" in
+                java) ;;
+                *) continue ;;
+              esac
+              read_ok=0
+            fi
+
+            scope="host"
+            if $SUDO grep -qE '(docker|containerd|libpod|kubepods|crio|lxc)' "/proc/${pid}/cgroup" 2>/dev/null; then
+              scope="container"
+            fi
+
+            # Пассивное чтение файла release через /proc/PID/root (работает и для контейнеров, включая distroless)
+            ver=""
+            if [ -n "$exe_clean" ]; then
+              jbin=$(dirname "$exe_clean")
+              jroot=$(dirname "$jbin")
+              jparent=$(dirname "$jroot")
+              for rf in "/proc/${pid}/root${jroot}/release" "/proc/${pid}/root${jparent}/release"; do
+                if $SUDO test -r "$rf" 2>/dev/null; then
+                  jv=$($SUDO sed -n 's/^JAVA_VERSION=//p' "$rf" 2>/dev/null | head -n1 | tr -d '"\r')
+                  ji=$($SUDO sed -n 's/^IMPLEMENTOR=//p' "$rf" 2>/dev/null | head -n1 | tr -d '"\r')
+                  gv=$($SUDO sed -n 's/^GRAALVM_VERSION=//p' "$rf" 2>/dev/null | head -n1 | tr -d '"\r')
+                  iv=$($SUDO sed -n 's/^IMPLEMENTOR_VERSION=//p' "$rf" 2>/dev/null | head -n1 | tr -d '"\r')
+                  if [ -n "$gv" ]; then
+                    ver="${jv:-unknown} (${ji:-GraalVM}; GraalVM=${gv})"
+                    break
+                  elif [ -n "$jv" ]; then
+                    case "$iv" in
+                      *[Gg]raal*) ver="${jv} (${iv})" ;;
+                      *) ver="${jv}${ji:+ ($ji)}" ;;
+                    esac
+                    break
+                  fi
+                fi
+              done
+            fi
+            [ -n "$ver" ] || ver="unknown"
+
+            # Проверка флагов смягчения (только whitelist-переменные JVM, секреты не читаются и не выводятся)
+            env_opts=""
+            if $SUDO test -r "/proc/${pid}/environ" 2>/dev/null; then
+              env_opts=$($SUDO tr '\0' '\n' < "/proc/${pid}/environ" 2>/dev/null | grep -E '^(JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|JDK_JAVA_OPTIONS|JAVA_OPTS|LS_JAVA_OPTS|CATALINA_OPTS|ES_JAVA_OPTS)=' | sed 's/^[^=]*=//' | tr '\n' ' ' || true)
+            else
+              [ "$PRIV_OK" -eq 0 ] && read_ok=0
+            fi
+
+            full_cmd="$args"
+            if $SUDO test -r "/proc/${pid}/cmdline" 2>/dev/null; then
+              full_cmd=$($SUDO tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || printf '%s' "$args")
+            fi
+            mitig=$(printf '%s %s\n' "$env_opts" "$full_cmd" | extract_jvm_mitigation)
+
+            p_ports=""
+            if [ "$SOCK_TOOL" = "ss" ] && [ -n "$SS_OUT" ]; then
+              p_ports=$(printf '%s\n' "$SS_OUT" | awk -v pid="$pid" '$1=="LISTEN" && (index($0, "pid=" pid ",") > 0 || index($0, "," pid ",") > 0) {print $4}' | sort -u | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+            elif [ "$SOCK_TOOL" = "netstat" ] && [ -n "$NETSTAT_OUT" ]; then
+              p_ports=$(printf '%s\n' "$NETSTAT_OUT" | awk -v pid="$pid" '$1 ~ /^tcp/ && $6=="LISTEN" && index($7, pid "/") == 1 {print $4}' | sort -u | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+            fi
+            net_exp=$(classify_ports "$p_ports" "$scope")
+
+            safe_ver=$(printf '%s' "$ver" | tr '\r\n"|' '    ' | cut -c1-100)
+            safe_exe=$(printf '%s' "${exe_raw:-unreadable}" | tr '\r\n"|' '    ' | cut -c1-120)
+            safe_cmd=$(printf '%s' "$args" | tr '\r\n"|' '    ' | cut -c1-120)
+            printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
+              "$scope" "$pid" "$safe_ver" "$mitig" "$p_ports" "$net_exp" "$read_ok" "$safe_exe" "$safe_cmd"
+          done
+          {% endraw %}
+      register: running_java_scan
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Оценить условия эксплуатации CVE-2026-114938 по хосту
+      ansible.builtin.set_fact:
+        host_exploit_report: "{{ _report | from_json }}"
+      vars:
+        _report: >-
+          {%- macro eval_ver(ver_str, ctx_str) -%}
+          {%- set raw_v = ver_str | default('', true) | string -%}
+          {%- set all_low = (raw_v ~ ' ' ~ (ctx_str | default('', true) | string)) | lower -%}
+          {%- set clean_v = raw_v | regex_replace('~.*$', '') | regex_replace('\\+.*$', '') | regex_replace('(?i)(ubuntu|debian|alpine|oraclelinux|redos|ol|el|red)[0-9._-]*', '') -%}
+          {%- set gv_hits = raw_v | regex_findall('(?i)graalvm(?:_version)?[=:\\s]+([0-9]+\\.[0-9]+(?:\\.[0-9]+){0,3})') -%}
+          {%- set g213_hits = (clean_v | regex_findall('(?:^|[^0-9.])(21\\.3\\.[0-9]+(?:\\.[0-9]+){0,2})')) if ('graal' in all_low) else [] -%}
+          {%- if gv_hits | length > 0 -%}
+            {%- set gver = gv_hits[0] -%}
+            {%- if gver.startswith('21.3.') -%}
+              {{ 'AFFECTED' if (gver is ansible.builtin.version(cve_graalvm_ee_21_3_max, '<=')) else 'NOT_AFFECTED' }}
+            {%- else -%}
+              {%- set gmaj = gver.split('.')[0] -%}
+              {%- if gmaj == '17' -%}
+                {{ 'NOT_AFFECTED' if (gver is ansible.builtin.version(cve_java_17_min_version, '<')) else ('AFFECTED' if (gver is ansible.builtin.version(cve_java_max_versions['17'], '<=')) else 'NOT_AFFECTED') }}
+              {%- elif gmaj in cve_java_max_versions -%}
+                {{ 'AFFECTED' if (gver is ansible.builtin.version(cve_java_max_versions[gmaj], '<=')) else 'NOT_AFFECTED' }}
+              {%- elif (gmaj | int) < 17 or (gmaj | int) > 27 -%}
+                NOT_AFFECTED
+              {%- else -%}
+                EOL_BRANCH
+              {%- endif -%}
+            {%- endif -%}
+          {%- elif g213_hits | length > 0 -%}
+            {{ 'AFFECTED' if (g213_hits[0] is ansible.builtin.version(cve_graalvm_ee_21_3_max, '<=')) else 'NOT_AFFECTED' }}
+          {%- else -%}
+            {%- set j8_hits = clean_v | regex_findall('(?i)(?:1\\.8\\.0[._]|(?:^|[^0-9])8u)([0-9]+)') -%}
+            {%- if j8_hits | length > 0 -%}
+              {{ 'AFFECTED' if ((all_low is search('perf')) and ((j8_hits[0] | int) <= (cve_java_8_max_update | int))) else 'NOT_AFFECTED' }}
+            {%- else -%}
+              {%- set jm_hits = clean_v | regex_findall('(?:^|[^0-9.])((?:[79]|[1-3][0-9])\\.[0-9]+(?:\\.[0-9]+){0,3})') -%}
+              {%- if jm_hits | length > 0 -%}
+                {%- set jver = jm_hits[0] -%}
+                {%- set jmaj = jver.split('.')[0] -%}
+                {%- set jmaj_i = jmaj | int -%}
+                {%- if jmaj == '17' -%}
+                  {{ 'NOT_AFFECTED' if (jver is ansible.builtin.version(cve_java_17_min_version, '<')) else ('AFFECTED' if (jver is ansible.builtin.version(cve_java_max_versions['17'], '<=')) else 'NOT_AFFECTED') }}
+                {%- elif jmaj in cve_java_max_versions -%}
+                  {{ 'AFFECTED' if (jver is ansible.builtin.version(cve_java_max_versions[jmaj], '<=')) else 'NOT_AFFECTED' }}
+                {%- elif jmaj_i < 17 or jmaj_i > 27 -%}
+                  NOT_AFFECTED
+                {%- else -%}
+                  EOL_BRANCH
+                {%- endif -%}
+              {%- else -%}
+                UNKNOWN
+              {%- endif -%}
+            {%- endif -%}
+          {%- endif -%}
+          {%- endmacro -%}
+          {% set procs = [] %}
+          {% set ns = namespace(affected_or_unknown=0, unmitigated=0, net_exposed=0, mitigated=0, priv_limited=0) %}
+          {% for line in (running_java_scan.stdout_lines | default([])) %}
+            {% set p = line.split('|', 8) %}
+            {% if p | length == 9 %}
+              {% set vst = eval_ver(p[2], p[7] ~ ' ' ~ p[8]) | trim %}
+              {% set has_mitig = (p[3] | trim | length) > 0 %}
+              {% set is_risk_ver = vst in ['AFFECTED', 'EOL_BRANCH', 'UNKNOWN'] %}
+              {% set is_net = p[5] in ['EXTERNAL', 'CONTAINER_NETNS', 'UNKNOWN_NO_ROOT'] %}
+              {% if is_risk_ver %}
+                {% set ns.affected_or_unknown = ns.affected_or_unknown + 1 %}
+                {% if has_mitig %}
+                  {% set ns.mitigated = ns.mitigated + 1 %}
+                {% else %}
+                  {% set ns.unmitigated = ns.unmitigated + 1 %}
+                  {% if is_net %}
+                    {% set ns.net_exposed = ns.net_exposed + 1 %}
+                  {% endif %}
+                {% endif %}
+              {% endif %}
+              {% if p[6] == '0' or p[5] == 'UNKNOWN_NO_ROOT' %}
+                {% set ns.priv_limited = ns.priv_limited + 1 %}
+              {% endif %}
+              {% set _ = procs.append({
+                'scope': p[0],
+                'pid': p[1],
+                'version': p[2],
+                'ver_status': vst,
+                'mitigation_flag': p[3],
+                'ports': p[4],
+                'net_exposure': p[5],
+                'read_ok': (p[6] == '1'),
+                'exe': p[7]
+              }) %}
+            {% endif %}
+          {% endfor %}
+          {% set cpu_met = cpu_check.cpu_condition_met %}
+          {% if cpu_met == 'NO' %}
+            {% set verdict = 'NOT_EXPLOITABLE_SAFE_CPU' %}
+          {% elif procs | length == 0 %}
+            {% set verdict = 'NOT_EXPLOITABLE_NO_RUNNING_JAVA' %}
+          {% elif ns.affected_or_unknown == 0 %}
+            {% set verdict = 'NOT_EXPLOITABLE_SAFE_VERSIONS' %}
+          {% elif ns.unmitigated == 0 %}
+            {% set verdict = 'MITIGATED_BY_JVM_FLAGS' %}
+          {% elif cpu_met == 'UNKNOWN' %}
+            {% set verdict = 'MANUAL_CHECK_CPU_UNKNOWN' %}
+          {% elif ns.net_exposed > 0 %}
+            {% set verdict = 'EXPLOITABLE_HIGH' %}
+          {% else %}
+            {% set verdict = 'EXPLOITABLE_LOCAL_ONLY' %}
+          {% endif %}
+          {{
+            {
+              'cpu': cpu_check,
+              'running_java_count': procs | length,
+              'affected_or_unknown_ver_count': ns.affected_or_unknown,
+              'unmitigated_count': ns.unmitigated,
+              'mitigated_count': ns.mitigated,
+              'network_exposed_unmitigated_count': ns.net_exposed,
+              'priv_limited_count': ns.priv_limited,
+              'exploitability_status': verdict,
+              'processes': procs
+            } | to_json
+          }}
+
+    - name: Вывод проверки флагов CPU и условий эксплуатации на экран по хосту
+      ansible.builtin.debug:
+        msg:
+          host: "{{ inventory_hostname }}"
+          os: "{{ ansible_facts.distribution | default('Unknown') }} {{ ansible_facts.distribution_version | default('') }}"
+          cve_id: "{{ cve_id }}"
+          cpu_flags:
+            arch: "{{ host_exploit_report.cpu.arch }}"
+            model: "{{ host_exploit_report.cpu.model }}"
+            avx512f: "{{ host_exploit_report.cpu.avx512f }}"
+            avx512bw: "{{ host_exploit_report.cpu.avx512bw }}"
+            avx512vbmi: "{{ host_exploit_report.cpu.avx512vbmi }}"
+            bmi2: "{{ host_exploit_report.cpu.bmi2 }}"
+            cpu_condition_met: "{{ host_exploit_report.cpu.cpu_condition_met }}"
+          conditions:
+            running_java_count: "{{ host_exploit_report.running_java_count }}"
+            affected_or_unknown_ver_count: "{{ host_exploit_report.affected_or_unknown_ver_count }}"
+            unmitigated_count: "{{ host_exploit_report.unmitigated_count }}"
+            network_exposed_unmitigated_count: "{{ host_exploit_report.network_exposed_unmitigated_count }}"
+            priv_limited_count: "{{ host_exploit_report.priv_limited_count }}"
+          exploitability_status: "{{ host_exploit_report.exploitability_status }}"
+          processes: "{{ host_exploit_report.processes }}"
+
+- name: Сохранить сводный CSV-отчет по флагам и условиям эксплуатации на adm.lin
+  hosts: adm.lin
+  gather_facts: false
+
+  vars:
+    cve_id: "CVE-2026-114938"
+    report_dir: "/tmp/ansible_reports"
+    # Поменяйте на ";" для прямого открытия CSV в русском Excel
+    csv_sep: ","
+    csv_bom: true
+
+  tasks:
+    - name: Сформировать список проверенных хостов и статистику по статусам
+      ansible.builtin.set_fact:
+        audited_hosts_list: "{{ query('ansible.builtin.inventory_hostnames', _hosts_pattern) }}"
+      vars:
+        _hosts_pattern: >-
+          {{
+            (hosts | join(','))
+            if (hosts is defined and hosts is sequence and hosts is not string)
+            else (hosts | default('', true) | string | replace(';', ',') | split(',') | map('trim') | reject('equalto', '') | join(','))
+          }}
+
+    - name: Создать каталог для отчетов на adm.lin
+      ansible.builtin.file:
+        path: "{{ report_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Сохранить единый CSV-отчет (1 строка = 1 хост) на adm.lin
+      ansible.builtin.copy:
+        dest: "{{ report_dir }}/cve_2026_114938_conditions_{{ lookup('ansible.builtin.pipe', 'date +%Y%m%d_%H%M%S') }}.csv"
+        mode: "0644"
+        content: |
+          {%- macro q(val) -%}
+          {%- set s = val | default('', true) | string | replace('\r', ' ') | replace('\n', ' ') -%}
+          {%- set s_lead = s | trim -%}
+          {%- if (s | length > 0 and s[0] in ['=', '+', '-', '@', '\t']) or (s_lead | length > 0 and s_lead[0] in ['=', '+', '-', '@']) -%}
+          {%- set s_safe = "'" ~ s -%}
+          {%- else -%}
+          {%- set s_safe = s -%}
+          {%- endif -%}
+          "{{ s_safe | replace('"', '""') }}"
+          {%- endmacro -%}
+          {%- if csv_bom | bool %}{{ '\ufeff' }}{% endif %}host{{ csv_sep }}os{{ csv_sep }}arch{{ csv_sep }}cpu_model{{ csv_sep }}avx512f{{ csv_sep }}avx512bw{{ csv_sep }}avx512vbmi{{ csv_sep }}bmi2{{ csv_sep }}cpu_condition_met{{ csv_sep }}running_java_count{{ csv_sep }}affected_ver_count{{ csv_sep }}unmitigated_count{{ csv_sep }}network_exposed_count{{ csv_sep }}exploitability_status{{ csv_sep }}java_processes_details
+          {% for h in audited_hosts_list -%}
+          {% set hv = hostvars[h] | default({}) -%}
+          {% if hv.host_exploit_report is defined -%}
+          {% set r = hv.host_exploit_report -%}
+          {% set os_name = ((hv.ansible_facts.distribution | default('Unknown')) ~ ' ' ~ (hv.ansible_facts.distribution_version | default(''))) | trim -%}
+          {% set p_list = [] -%}
+          {% for p in r.processes -%}
+          {% set item = '[' ~ p.scope ~ ' pid=' ~ p.pid ~ ' ver=' ~ p.version ~ ' (' ~ p.ver_status ~ ') mitig=' ~ (p.mitigation_flag if p.mitigation_flag else 'none') ~ ' net=' ~ p.net_exposure ~ ((' ports=' ~ p.ports) if p.ports else '') ~ ']' -%}
+          {% set _ = p_list.append(item) -%}
+          {% endfor -%}
+          {% set det = (p_list | join('; ')) ~ ((' [WARN:no_root_proc_read]') if r.priv_limited_count > 0 else '') -%}
+          {{ q(h) }}{{ csv_sep }}{{ q(os_name) }}{{ csv_sep }}{{ q(r.cpu.arch) }}{{ csv_sep }}{{ q(r.cpu.model) }}{{ csv_sep }}{{ q(r.cpu.avx512f) }}{{ csv_sep }}{{ q(r.cpu.avx512bw) }}{{ csv_sep }}{{ q(r.cpu.avx512vbmi) }}{{ csv_sep }}{{ q(r.cpu.bmi2) }}{{ csv_sep }}{{ q(r.cpu.cpu_condition_met) }}{{ csv_sep }}{{ q(r.running_java_count) }}{{ csv_sep }}{{ q(r.affected_or_unknown_ver_count) }}{{ csv_sep }}{{ q(r.unmitigated_count) }}{{ csv_sep }}{{ q(r.network_exposed_unmitigated_count) }}{{ csv_sep }}{{ q(r.exploitability_status) }}{{ csv_sep }}{{ q(det) }}
+          {% else -%}
+          {{ q(h) }}{{ csv_sep }}{{ q('unknown') }}{{ csv_sep }}{{ q('unknown') }}{{ csv_sep }}{{ q('unknown') }}{{ csv_sep }}{{ q('UNKNOWN') }}{{ csv_sep }}{{ q('UNKNOWN') }}{{ csv_sep }}{{ q('UNKNOWN') }}{{ csv_sep }}{{ q('UNKNOWN') }}{{ csv_sep }}{{ q('UNKNOWN') }}{{ csv_sep }}{{ q('') }}{{ csv_sep }}{{ q('') }}{{ csv_sep }}{{ q('') }}{{ csv_sep }}{{ q('') }}{{ csv_sep }}{{ q('UNREACHABLE') }}{{ csv_sep }}{{ q('') }}
+          {% endif -%}
+          {% endfor -%}
+      register: conditions_csv_report
+
+    - name: Показать итоговую сводку по статусам и путь к отчету на adm.lin
+      ansible.builtin.debug:
+        msg:
+          cve_id: "{{ cve_id }}"
+          total_hosts: "{{ audited_hosts_list | length }}"
+          status_counts: "{{ _counts | from_json }}"
+          report_path: "{{ conditions_csv_report.dest }}"
+      vars:
+        _counts: >-
+          {% set c = {} %}
+          {% for h in audited_hosts_list %}
+            {% set hv = hostvars[h] | default({}) %}
+            {% set st = hv.host_exploit_report.exploitability_status if (hv.host_exploit_report is defined) else 'UNREACHABLE' %}
+            {% set _ = c.update({st: (c.get(st, 0) + 1)}) %}
+          {% endfor %}
+          {{ c | to_json }}
