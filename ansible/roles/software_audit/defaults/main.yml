@@ -803,3 +803,241 @@ software_audit_profiles:
           java|java[0-9]*) check_cjava "$pexe" ;;
         esac
       done
+
+oracle_db:
+    rpm_packages:
+      - oracle-database-ee-19c
+      - oracle-database-ee-21c
+      - oracle-database-free-23ai
+      - oracle-database-xe-21c
+    rpm_package_regex: "^(oracle-database-(ee|se2?|xe|free).*|oracle-ee-.*|oracle-rdbms-server-.*)$"
+    deb_packages: []
+    deb_package_regex: "^oracle-database-(ee|se2?|xe|free).*$"
+    host_binaries: []
+    process_regex: "^(ora_pmon_|db_pmon_|tnslsnr)"
+    container_regex: "(^|[/:_-])(oracle/database|oracle-database|oracle-xe|oracle-free|oracle-ee|database/enterprise|database/free)([/:_.-]|$)"
+    exclude_container_regex: "(instantclient|oraclelinux|openjdk|graalvm)"
+    inspect_env_keys:
+      - ORACLE_VERSION
+      - ORACLE_EDITION
+      - ORACLE_HOME
+    inspect_detect_env_keys:
+      - ORACLE_HOME
+      - ORACLE_SID
+      - ORACLE_PDB
+    version_cmd_safe_static: true
+    version_cmd: |
+      oh="${ORACLE_HOME:-}"
+      if [ -z "$oh" ] && [ -r /etc/oratab ]; then
+        oh=$(awk -F: '$0 !~ /^[[:space:]]*#/ && NF>=2 && $2 ~ /^\// {print $2; exit}' /etc/oratab 2>/dev/null)
+      fi
+      if [ -n "$oh" ] && [ -r "$oh/inventory/ContentsXML/comps.xml" ]; then
+        bver=$(sed -n 's/.*NAME="oracle\.\(server\|rdbms\)"[^>]*VER="\([^"]*\)".*/\2/p' "$oh/inventory/ContentsXML/comps.xml" 2>/dev/null | head -n1)
+        printf '%s\n' "${bver:-oracle_db_detected}"
+        exit 0
+      fi
+    extra_host_cmd: |
+      SUDO=""
+      if [ "$(id -u)" -ne 0 ] && sudo -n true 2>/dev/null; then
+        SUDO="sudo -n"
+      fi
+
+      sanitize() {
+        printf '%s' "$1" | tr '\r\n"|' '    ' | sed 's/  */ /g; s/^ //; s/ $//'
+      }
+
+      # 1) Собираем все уникальные ORACLE_HOME из oraInst.loc, /etc/oratab и запущенных процессов
+      homes_list=$(
+        {
+          # 1a. Центральный OUI-инвентарь (/etc/oraInst.loc -> inventory.xml)
+          for inst_loc in /etc/oraInst.loc /var/opt/oracle/oraInst.loc; do
+            if $SUDO test -r "$inst_loc" 2>/dev/null; then
+              inv_dir=$($SUDO sed -n 's/^[[:space:]]*inventory_loc[[:space:]]*=[[:space:]]*//p' "$inst_loc" 2>/dev/null | head -n1 | tr -d '\r ')
+              inv_xml="${inv_dir}/ContentsXML/inventory.xml"
+              if [ -n "$inv_dir" ] && $SUDO test -r "$inv_xml" 2>/dev/null; then
+                $SUDO grep '<HOME ' "$inv_xml" 2>/dev/null | grep -v 'REMOVED="T"' | \
+                  sed -n 's/.*LOC="\([^"]*\)".*/\1/p'
+              fi
+            fi
+          done
+
+          # 1b. /etc/oratab
+          if $SUDO test -r /etc/oratab 2>/dev/null; then
+            $SUDO awk -F: '$0 !~ /^[[:space:]]*(#|$)/ && NF>=2 && $2 ~ /^\// {print $2}' /etc/oratab 2>/dev/null
+          fi
+
+          # 1c. Запущенные процессы БД (pmon) и listener (tnslsnr)
+          ps -eo pid=,comm=,args= 2>/dev/null | while read -r pid comm args; do
+            case "$comm $args" in
+              *ora_pmon_*|*db_pmon_*|*tnslsnr*)
+                if grep -qE '(docker|containerd|libpod|kubepods|crio)' "/proc/${pid}/cgroup" 2>/dev/null; then
+                  continue
+                fi
+                exe=$($SUDO readlink -f "/proc/${pid}/exe" 2>/dev/null || true)
+                if [ -n "$exe" ]; then
+                  dirname "$(dirname "$exe")"
+                fi
+                ;;
+            esac
+          done
+        } | sed 's:/*$::' | awk '/^\// && !seen[$0]++'
+      )
+
+      # 2) Для каждого ORACLE_HOME определяем тип (DB Server), базовую версию и последний патч
+      printf '%s\n' "$homes_list" | while IFS= read -r oh; do
+        [ -n "$oh" ] && $SUDO test -d "$oh" 2>/dev/null || continue
+
+        # Фильтруем только Oracle Database Server (отсекаем чистый Instant/Oracle Client и Middleware)
+        is_db=0
+        $SUDO test -x "$oh/bin/oracle" 2>/dev/null && is_db=1
+        comps_xml="$oh/inventory/ContentsXML/comps.xml"
+        base_ver=""
+        if $SUDO test -r "$comps_xml" 2>/dev/null; then
+          base_ver=$($SUDO sed -n 's/.*NAME="oracle\.server"[^>]*VER="\([^"]*\)".*/\1/p' "$comps_xml" 2>/dev/null | head -n1)
+          [ -n "$base_ver" ] || base_ver=$($SUDO sed -n 's/.*NAME="oracle\.rdbms"[^>]*VER="\([^"]*\)".*/\1/p' "$comps_xml" 2>/dev/null | head -n1)
+          [ -n "$base_ver" ] && is_db=1
+        fi
+        [ "$is_db" -eq 1 ] || continue
+
+        oh_owner=$($SUDO stat -c '%U' "$oh/bin/oracle" 2>/dev/null || $SUDO stat -c '%U' "$oh" 2>/dev/null || echo "unknown")
+        oh_uid=$($SUDO stat -c '%u' "$oh/bin/oracle" 2>/dev/null || $SUDO stat -c '%u' "$oh" 2>/dev/null || echo "0")
+
+        # Получаем список активных патчей через OPatch строго от владельца ORACLE_HOME (НИКОГДА от root)
+        patches_raw=""
+        patch_src="none"
+        if $SUDO test -x "$oh/OPatch/opatch" 2>/dev/null && [ "$oh_uid" != "0" ] && [ "$oh_owner" != "root" ] && [ "$oh_owner" != "unknown" ]; then
+          if [ "$(id -u)" -eq "$oh_uid" ]; then
+            patches_raw=$(timeout 20 env ORACLE_HOME="$oh" OPATCH_NO_FUSER=true "$oh/OPatch/opatch" lspatches -oh "$oh" 2>/dev/null | grep -E '^[0-9]+;' || true)
+          elif [ -n "$SUDO" ] || [ "$(id -u)" -eq 0 ]; then
+            patches_raw=$($SUDO timeout 20 su -s /bin/sh "$oh_owner" -c "ORACLE_HOME='$oh' OPATCH_NO_FUSER=true '$oh/OPatch/opatch' lspatches -oh '$oh'" 2>/dev/null | grep -E '^[0-9]+;' || true)
+          fi
+          [ -n "$patches_raw" ] && patch_src="opatch_lspatches"
+        fi
+
+        # Пассивный fallback: чтение inventory/oneoffs/*/etc/config/inventory.xml без запуска OPatch
+        if [ -z "$patches_raw" ] && $SUDO test -d "$oh/inventory/oneoffs" 2>/dev/null; then
+          patches_raw=$(
+            for pdir in "$oh"/inventory/oneoffs/*; do
+              $SUDO test -d "$pdir" 2>/dev/null || continue
+              pid_num=$(basename "$pdir")
+              pxml="$pdir/etc/config/inventory.xml"
+              if $SUDO test -r "$pxml" 2>/dev/null; then
+                pdesc=$($SUDO sed -n 's/.*patch_description="\([^"]*\)".*/\1/p' "$pxml" 2>/dev/null | head -n1)
+                printf '%s;%s\n' "$pid_num" "${pdesc:-One-off patch}"
+              fi
+            done
+          )
+          [ -n "$patches_raw" ] && patch_src="inventory_oneoffs"
+        fi
+
+        # Выделяем основной DB-патч (RU / PSU / Bundle Patch), OJVM и самый свежий по дате установки
+        patch_count=0
+        db_ru_line=""
+        ojvm_line=""
+        latest_line=""
+        latest_ts=0
+        latest_date=""
+
+        if [ -n "$patches_raw" ]; then
+          patch_count=$(printf '%s\n' "$patches_raw" | awk 'NF{c++} END{print c+0}')
+          db_ru_line=$(printf '%s\n' "$patches_raw" | grep -iE 'Database Release Update|Database Patch Set Update|Database Bundle Patch' | grep -ivE 'OCW|OJVM' | head -n1 || true)
+          ojvm_line=$(printf '%s\n' "$patches_raw" | grep -i 'OJVM' | head -n1 || true)
+
+          # Определяем самый свежий по mtime каталога oneoff (и дату установки)
+          latest_info=$(
+            printf '%s\n' "$patches_raw" | while IFS=';' read -r pnum pdesc; do
+              [ -n "$pnum" ] || continue
+              ts=0
+              if $SUDO test -d "$oh/inventory/oneoffs/$pnum" 2>/dev/null; then
+                ts=$($SUDO stat -c '%Y' "$oh/inventory/oneoffs/$pnum" 2>/dev/null || echo 0)
+              fi
+              printf '%s|%s|%s\n' "$ts" "$pnum" "$pdesc"
+            done | sort -t'|' -k1,1nr | head -n1
+          )
+          latest_ts=$(printf '%s' "$latest_info" | cut -d'|' -f1)
+          latest_pnum=$(printf '%s' "$latest_info" | cut -d'|' -f2)
+          latest_pdesc=$(printf '%s' "$latest_info" | cut -d'|' -f3-)
+          if [ -n "$latest_pnum" ]; then
+            latest_line="${latest_pnum} (${latest_pdesc})"
+          fi
+          if [ -n "$latest_ts" ] && [ "$latest_ts" -gt 0 ] 2>/dev/null; then
+            latest_date=$(date -d "@$latest_ts" '+%Y-%m-%d' 2>/dev/null || true)
+          fi
+        fi
+
+        # Список SID из /etc/oratab для данного ORACLE_HOME
+        oratab_sids=""
+        if $SUDO test -r /etc/oratab 2>/dev/null; then
+          oratab_sids=$($SUDO awk -F: -v oh="$oh" '$0 !~ /^[[:space:]]*(#|$)/ && $2 == oh {print $1}' /etc/oratab 2>/dev/null | tr '\n' ',' | sed 's/,$//')
+        fi
+
+        # Формируем версию: базовая версия + RU/PSU (или последний патч)
+        main_patch=""
+        if [ -n "$db_ru_line" ]; then
+          ru_id=$(printf '%s' "$db_ru_line" | cut -d';' -f1)
+          ru_desc=$(printf '%s' "$db_ru_line" | cut -d';' -f2-)
+          main_patch="RU/PSU: ${ru_id} (${ru_desc})"
+        elif [ -n "$latest_line" ]; then
+          main_patch="LastPatch: ${latest_line}"
+        else
+          main_patch="NoPatchesFound"
+        fi
+
+        ver_out=$(sanitize "${base_ver:-unknown}; ${main_patch}" | cut -c1-140)
+        det_out=$(sanitize "owner=${oh_owner}; sids=${oratab_sids:-none}; patch_src=${patch_src}; patches_total=${patch_count}; last_applied=${latest_line:-none}${latest_date:+ (${latest_date})}${ojvm_line:+; ojvm=${ojvm_line}}" | cut -c1-240)
+        printf 'fs_oracle_home|%s|installed|%s||%s\n' "$(sanitize "$oh")" "$ver_out" "$det_out"
+      done
+
+      # 3) Запущенные инстансы Oracle DB (pmon) и листенеры (tnslsnr) с портами
+      ps -eo pid=,user=,comm=,args= 2>/dev/null | while read -r pid puser comm args; do
+        ptype=""
+        pname=""
+        case "$comm $args" in
+          *ora_pmon_*|*db_pmon_*)
+            ptype="db_instance"
+            pname=$(printf '%s\n' "$args" | grep -oE '(ora|db)_pmon_[^ ]+' | head -n1 | sed 's/^\(ora\|db\)_pmon_//')
+            ;;
+          *tnslsnr*)
+            ptype="tnslsnr"
+            pname=$(printf '%s\n' "$args" | awk '{print $2}')
+            [ -n "$pname" ] || pname="LISTENER"
+            ;;
+          *) continue ;;
+        esac
+        if grep -qE '(docker|containerd|libpod|kubepods|crio)' "/proc/${pid}/cgroup" 2>/dev/null; then
+          continue
+        fi
+
+        exe=$($SUDO readlink -f "/proc/${pid}/exe" 2>/dev/null || true)
+        oh=""
+        bver=""
+        if [ -n "$exe" ]; then
+          oh=$(dirname "$(dirname "$exe")")
+          if $SUDO test -r "$oh/inventory/ContentsXML/comps.xml" 2>/dev/null; then
+            bver=$($SUDO sed -n 's/.*NAME="oracle\.\(server\|rdbms\)"[^>]*VER="\([^"]*\)".*/\2/p' "$oh/inventory/ContentsXML/comps.xml" 2>/dev/null | head -n1)
+          fi
+        fi
+
+        p_ports=""
+        if command -v ss >/dev/null 2>&1; then
+          p_ports=$($SUDO ss -lntp 2>/dev/null | awk -v pid="$pid" '$1=="LISTEN" && (index($0, "pid=" pid ",") > 0 || index($0, "," pid ",") > 0) {print $4}' | sort -u | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+        elif command -v netstat >/dev/null 2>&1; then
+          p_ports=$($SUDO netstat -lntp 2>/dev/null | awk -v pid="$pid" '$1 ~ /^tcp/ && $6=="LISTEN" && index($7, pid "/") == 1 {print $4}' | sort -u | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+        fi
+
+        safe_det=$(sanitize "type=${ptype}; user=${puser}; oracle_home=${oh:-unknown}; cmd=$(printf '%s' "$args" | cut -c1-120)")
+        printf 'oracle_process|%s:%s(pid:%s)|running|%s|%s|%s\n' \
+          "$ptype" "$(sanitize "${pname:-unknown}")" "$pid" "$(sanitize "${bver:-unknown}")" "$(sanitize "$p_ports")" "$safe_det"
+      done
+    deep_container_cmd: |
+      oh="${ORACLE_HOME:-}"
+      if [ -z "$oh" ] && [ -r /etc/oratab ]; then
+        oh=$(awk -F: '$0 !~ /^[[:space:]]*#/ && NF>=2 && $2 ~ /^\// {print $2; exit}' /etc/oratab 2>/dev/null)
+      fi
+      [ -n "$oh" ] && [ -r "$oh/inventory/ContentsXML/comps.xml" ] || exit 0
+      bver=$(sed -n 's/.*NAME="oracle\.\(server\|rdbms\)"[^>]*VER="\([^"]*\)".*/\2/p' "$oh/inventory/ContentsXML/comps.xml" 2>/dev/null | head -n1)
+      ru=""
+      if [ -x "$oh/OPatch/opatch" ] && [ "$(id -u)" -ne 0 ]; then
+        ru=$(timeout 15 env ORACLE_HOME="$oh" OPATCH_NO_FUSER=true "$oh/OPatch/opatch" lspatches -oh "$oh" 2>/dev/null | grep -iE 'Database Release Update|Patch Set Update|Bundle Patch' | grep -ivE 'OCW|OJVM' | head -n1 | tr '\r\n"|' '    ')
+      fi
+      printf '%s%s|oracle_home=%s\n' "${bver:-unknown}" "${ru:+; RU=${ru}}" "$oh"
