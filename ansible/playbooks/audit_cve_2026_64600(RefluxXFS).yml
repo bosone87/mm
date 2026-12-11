@@ -1,0 +1,85 @@
+---
+- name: Audit CVE-2026-64600 (RefluXFS) on RHEL hosts
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    target_rhel_versions:
+      - "7.9"
+      - "8.6"
+      - "8.9"
+
+  tasks:
+    - name: 1. Evaluate OS and RHEL version applicability
+      ansible.builtin.set_fact:
+        is_target_rhel: >-
+          {{
+            ansible_distribution == 'RedHat' and
+            ansible_distribution_version in target_rhel_versions
+          }}
+        is_vulnerable_branch: >-
+          {{
+            ansible_distribution == 'RedHat' and
+            (ansible_distribution_major_version | int) >= 8
+          }}
+
+    - name: 2. Find mounted XFS filesystems (only for vulnerable RHEL 8+ branch)
+      ansible.builtin.set_fact:
+        xfs_mounts: >-
+          {{
+            ansible_mounts
+            | selectattr('fstype', 'equalto', 'xfs')
+            | map(attribute='mount')
+            | list
+          }}
+      when:
+        - is_target_rhel
+        - is_vulnerable_branch
+
+    - name: 3. Check reflink status on each XFS mount point
+      ansible.builtin.command:
+        cmd: "xfs_info {{ item }}"
+      loop: "{{ xfs_mounts | default([]) }}"
+      register: xfs_info_results
+      changed_when: false
+      failed_when: false
+      when:
+        - is_target_rhel
+        - is_vulnerable_branch
+        - (xfs_mounts | default([]) | length) > 0
+
+    - name: 4. Extract XFS mounts with reflink=1
+      ansible.builtin.set_fact:
+        reflink_enabled_mounts: >-
+          {{
+            xfs_info_results.results | default([])
+            | selectattr('rc', 'defined')
+            | selectattr('rc', 'equalto', 0)
+            | selectattr('stdout', 'search', 'reflink=1')
+            | map(attribute='item')
+            | list
+          }}
+      when:
+        - is_target_rhel
+        - is_vulnerable_branch
+        - (xfs_mounts | default([]) | length) > 0
+
+    - name: 5. Determine final CVE-2026-64600 status
+      ansible.builtin.set_fact:
+        cve_status: >-
+          {%- if not is_target_rhel -%}
+            SKIPPED (OS: {{ ansible_distribution }} {{ ansible_distribution_version }})
+          {%- elif not is_vulnerable_branch -%}
+            NOT_VULNERABLE (RHEL {{ ansible_distribution_version }}, kernel {{ ansible_kernel }} < 4.11)
+          {%- elif (xfs_mounts | default([]) | length) == 0 -%}
+            NOT_VULNERABLE (No XFS mounts found)
+          {%- elif (reflink_enabled_mounts | default([]) | length) > 0 -%}
+            VULNERABLE (reflink=1 on: {{ reflink_enabled_mounts | join(', ') }})
+          {%- else -%}
+            NOT_VULNERABLE (XFS present, reflink=0 on all mounts)
+          {%- endif -%}
+
+    - name: 6. Print audit result per host
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }} | {{ ansible_distribution }} {{ ansible_distribution_version }} | {{ cve_status }}"
