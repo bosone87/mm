@@ -1,0 +1,200 @@
+---
+- name: Развертывание и проверка SystemTap-меры по CVE-2026-64600 (RefluXFS)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    target_rhel_versions:
+      - "8.6"
+      - "8.9"
+    stp_script_path: "/usr/local/sbin/refluxfs_mitigation.stp"
+    service_name: "cve-2026-64600-mitigation"
+    module_name: "refluxfs_mitigation"
+
+  tasks:
+    - name: 1. Проверка, что хост работает на целевой версии RHEL 8
+      ansible.builtin.set_fact:
+        is_target_host: >-
+          {{
+            ansible_distribution == 'RedHat' and
+            ansible_distribution_version in target_rhel_versions
+          }}
+
+    - name: 2. Поиск смонтированных файловых систем XFS
+      ansible.builtin.set_fact:
+        xfs_mounts: >-
+          {{
+            ansible_mounts
+            | selectattr('fstype', 'equalto', 'xfs')
+            | map(attribute='mount')
+            | list
+          }}
+      when: is_target_host
+
+    - name: 3. Проверка параметра reflink на разделах XFS
+      ansible.builtin.command:
+        cmd: "xfs_info {{ item }}"
+      loop: "{{ xfs_mounts | default([]) }}"
+      register: xfs_info_results
+      changed_when: false
+      failed_when: false
+      when:
+        - is_target_host
+        - (xfs_mounts | default([]) | length) > 0
+
+    - name: 4. Отбор разделов XFS с включенным reflink=1
+      ansible.builtin.set_fact:
+        reflink_enabled_mounts: >-
+          {{
+            xfs_info_results.results | default([])
+            | selectattr('rc', 'defined')
+            | selectattr('rc', 'equalto', 0)
+            | selectattr('stdout', 'search', 'reflink=1')
+            | map(attribute='item')
+            | list
+          }}
+      when:
+        - is_target_host
+        - (xfs_mounts | default([]) | length) > 0
+
+    - name: 5. Определение необходимости применения меры
+      ansible.builtin.set_fact:
+        needs_mitigation: "{{ (reflink_enabled_mounts | default([]) | length) > 0 }}"
+
+    - name: 6. Проверка наличия установленного SystemTap (stap)
+      ansible.builtin.command:
+        cmd: "command -v stap"
+      register: stap_check
+      changed_when: false
+      failed_when: stap_check.rc != 0
+      when: needs_mitigation
+
+    - name: 7. Копирование скрипта SystemTap от Red Hat
+      ansible.builtin.copy:
+        dest: "{{ stp_script_path }}"
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          probe begin {
+                  printf("refluxfs mitigation loaded\n")
+          }
+
+          probe module("xfs").function("xfs_file_remap_range").call {
+                  $remap_flags = 0xffff
+          }
+
+          probe module("xfs").function("xfs_file_remap_range").return {
+                  $return = -95
+          }
+
+          probe end {
+                  printf("refluxfs mitigation unloaded\n")
+          }
+      notify: Перезапуск сервиса защиты SystemTap
+      when: needs_mitigation
+
+    - name: 8. Создание systemd-юнита для автозапуска после перезагрузки
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ service_name }}.service"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=SystemTap mitigation for CVE-2026-64600 (RefluXFS)
+          After=local-fs.target
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/bin/stap -g -m {{ module_name }} {{ stp_script_path }}
+          Restart=on-failure
+          RestartSec=5s
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Перезапуск сервиса защиты SystemTap
+      when: needs_mitigation
+
+    - name: 9. Включение и запуск systemd-сервиса защиты
+      ansible.builtin.systemd:
+        name: "{{ service_name }}"
+        daemon_reload: true
+        enabled: true
+        state: started
+      when: needs_mitigation
+
+    - name: 10. Применение обработчиков (handlers) перед проверкой
+      ansible.builtin.meta: flush_handlers
+
+    - name: 11. Ожидание компиляции и загрузки модуля SystemTap в ядро
+      ansible.builtin.command:
+        cmd: "lsmod"
+      register: lsmod_check
+      until: lsmod_check.stdout is search('^' ~ module_name ~ '\\s', multiline=True)
+      retries: 12
+      delay: 5
+      changed_when: false
+      when: needs_mitigation
+
+    - name: 12. Безопасная проверка блокировки reflink на разделе XFS
+      when: needs_mitigation
+      vars:
+        test_base: "{{ reflink_enabled_mounts[0] | regex_replace('/$', '') }}"
+        test_src: "{{ test_base }}/.cve_2026_64600_test.src"
+        test_dst: "{{ test_base }}/.cve_2026_64600_test.dst"
+        test_auto: "{{ test_base }}/.cve_2026_64600_test.auto"
+      block:
+        - name: 12a. Создание тестового файла размером 1 МБ на XFS
+          ansible.builtin.command:
+            cmd: "dd if=/dev/zero of={{ test_src }} bs=1M count=1 status=none"
+          changed_when: false
+
+        - name: 12b. Попытка принудительного клонирования (должна вернуть ошибку)
+          ansible.builtin.command:
+            cmd: "cp --reflink=always {{ test_src }} {{ test_dst }}"
+          register: reflink_always_test
+          changed_when: false
+          failed_when: false
+
+        - name: 12c. Проверка штатного копирования с откатом (reflink=auto)
+          ansible.builtin.command:
+            cmd: "cp --reflink=auto {{ test_src }} {{ test_auto }}"
+          register: reflink_auto_test
+          changed_when: false
+          failed_when: reflink_auto_test.rc != 0
+
+        - name: 12d. Подтверждение, что блокировка reflink работает корректно
+          ansible.builtin.assert:
+            that:
+              - reflink_always_test.rc != 0
+              - "'Operation not supported' in reflink_always_test.stderr"
+            fail_msg: >-
+              ОШИБКА ЗАЩИТЫ на {{ inventory_hostname }}!
+              cp --reflink=always вернул код={{ reflink_always_test.rc }}, stderr={{ reflink_always_test.stderr }}
+            success_msg: >-
+              ЗАЩИТА ПОДТВЕРЖДЕНА на {{ inventory_hostname }} ({{ test_base }}):
+              reflink=always заблокирован (Operation not supported), reflink=auto работает.
+      always:
+        - name: 12e. Удаление временных тестовых файлов
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - "{{ test_src }}"
+            - "{{ test_dst }}"
+            - "{{ test_auto }}"
+          changed_when: false
+
+    - name: 13. Вывод статуса для пропущенных хостов
+      ansible.builtin.debug:
+        msg: "{{ inventory_hostname }}: Пропущен (не целевая RHEL 8 или нет XFS с reflink=1)"
+      when: not needs_mitigation
+
+  handlers:
+    - name: Перезапуск сервиса защиты SystemTap
+      ansible.builtin.systemd:
+        name: "{{ service_name }}"
+        daemon_reload: true
+        state: restarted
