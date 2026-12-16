@@ -70,7 +70,32 @@
       failed_when: stap_check.rc != 0
       when: needs_mitigation
 
-    - name: 7. Копирование скрипта SystemTap от Red Hat
+    # - name: 7. Копирование скрипта SystemTap от Red Hat
+    #   ansible.builtin.copy:
+    #     dest: "{{ stp_script_path }}"
+    #     owner: root
+    #     group: root
+    #     mode: "0600"
+    #     content: |
+    #       probe begin {
+    #               printf("refluxfs mitigation loaded\n")
+    #       }
+
+    #       probe module("xfs").function("xfs_file_remap_range").call {
+    #               $remap_flags = 0xffff
+    #       }
+
+    #       probe module("xfs").function("xfs_file_remap_range").return {
+    #               $return = -95
+    #       }
+
+    #       probe end {
+    #               printf("refluxfs mitigation unloaded\n")
+    #       }
+    #   notify: Перезапуск сервиса защиты SystemTap
+    #   when: needs_mitigation
+
+    - name: 7. Копирование DWARF-less скрипта SystemTap (без debuginfo)
       ansible.builtin.copy:
         dest: "{{ stp_script_path }}"
         owner: root
@@ -78,15 +103,15 @@
         mode: "0600"
         content: |
           probe begin {
-                  printf("refluxfs mitigation loaded\n")
+                  printf("refluxfs mitigation loaded (dwarf-less)\n")
           }
 
-          probe module("xfs").function("xfs_file_remap_range").call {
-                  $remap_flags = 0xffff
+          probe kprobe.module("xfs").function("xfs_file_remap_range") {
+                  %{ CONTEXT->kregs->r9 = 0xffff; %}
           }
 
-          probe module("xfs").function("xfs_file_remap_range").return {
-                  $return = -95
+          probe kprobe.module("xfs").function("xfs_file_remap_range").return {
+                  %{ CONTEXT->kregs->ax = (unsigned long)-95; %}
           }
 
           probe end {
@@ -123,7 +148,9 @@
         daemon_reload: true
         enabled: true
         state: started
-      when: needs_mitigation
+      when: 
+        - needs_mitigation
+        - not ansible_check_mode
 
     - name: 10. Применение обработчиков (handlers) перед проверкой
       ansible.builtin.meta: flush_handlers
@@ -136,10 +163,14 @@
       retries: 12
       delay: 5
       changed_when: false
-      when: needs_mitigation
+      when: 
+       - needs_mitigation
+       - not ansible_check_mode
 
     - name: 12. Безопасная проверка блокировки reflink на разделе XFS
-      when: needs_mitigation
+      when: 
+        - needs_mitigation
+        - not ansible_check_mode
       vars:
         test_base: "{{ reflink_enabled_mounts[0] | regex_replace('/$', '') }}"
         test_src: "{{ test_base }}/.cve_2026_64600_test.src"
@@ -198,3 +229,5 @@
         name: "{{ service_name }}"
         daemon_reload: true
         state: restarted
+      when:
+        - not ansible_check_mode
