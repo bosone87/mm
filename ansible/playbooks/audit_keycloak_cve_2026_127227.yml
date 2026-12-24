@@ -1,0 +1,315 @@
+---
+- name: Read-only аудит Keycloak / RHBK / RH-SSO на Linux-хостах (CVE-2026-127227)
+  hosts: all
+  become: true
+  gather_facts: true
+  vars:
+    search_dirs: "/opt /usr/local /srv /var/lib /home"
+
+  tasks:
+    - name: Проверка установленных RPM-пакетов (RHEL / Oracle Linux / CentOS / РЕД ОС)
+      ansible.builtin.shell: |
+        set -o pipefail
+        rpm -qa --qf '%{NAME}-%{VERSION}-%{RELEASE}\n' | grep -iE 'keycloak|rh-sso|rhbk' || true
+      args:
+        executable: /bin/bash
+      when: ansible_facts['pkg_mgr'] in ['yum', 'dnf', 'rpm']
+      register: rpm_check
+      changed_when: false
+      check_mode: false
+
+    - name: Проверка установленных DEB-пакетов (Debian / Ubuntu)
+      ansible.builtin.shell: |
+        set -o pipefail
+        dpkg-query -W -f='${Package}-${Version}\n' | grep -iE 'keycloak|rh-sso|rhbk' || true
+      args:
+        executable: /bin/bash
+      when: ansible_facts['pkg_mgr'] == 'apt'
+      register: deb_check
+      changed_when: false
+      check_mode: false
+
+    - name: Поиск контейнеров Keycloak (Docker, Podman, containerd/crictl)
+      ansible.builtin.shell: |
+        results=""
+        if command -v docker >/dev/null 2>&1; then
+          out=$(docker ps -a --format 'docker:{{.Names}}({{.Image}})[{{.Status}}]' 2>/dev/null | grep -iE 'keycloak|rh-sso|rhbk' || true)
+          [ -n "$out" ] && results="${results}${out}\n"
+        fi
+        if command -v podman >/dev/null 2>&1; then
+          out=$(podman ps -a --format 'podman:{{.Names}}({{.Image}})[{{.Status}}]' 2>/dev/null | grep -iE 'keycloak|rh-sso|rhbk' || true)
+          [ -n "$out" ] && results="${results}${out}\n"
+        fi
+        if command -v crictl >/dev/null 2>&1; then
+          out=$(crictl ps -a 2>/dev/null | grep -iE 'keycloak|rh-sso|rhbk' | awk '{print "crictl:"$7"("$2")["$5"]"}' || true)
+          [ -n "$out" ] && results="${results}${out}\n"
+        fi
+        printf "%b" "$results"
+      args:
+        executable: /bin/bash
+      register: container_check
+      changed_when: false
+      check_mode: false
+
+    - name: Проверка запущенных процессов Keycloak
+      ansible.builtin.shell: |
+        set -o pipefail
+        ps -eo pid,user,args | grep -iE 'keycloak|kc\.sh|rh-sso' | grep -v grep || true
+      args:
+        executable: /bin/bash
+      register: proc_check
+      changed_when: false
+      check_mode: false
+
+    - name: Поиск standalone-файлов Keycloak на локальных ФС (-xdev)
+      ansible.builtin.shell: |
+        for d in {{ search_dirs }}; do
+          [ -d "$d" ] && find "$d" -maxdepth 4 -xdev \( -name "kc.sh" -o -name "keycloak-server-*.jar" \) 2>/dev/null
+        done | sort -u || true
+      args:
+        executable: /bin/bash
+      register: fs_check
+      changed_when: false
+      check_mode: false
+
+    - name: Извлечение точных версий из пакетов, контейнеров и kc.sh
+      ansible.builtin.shell: |
+        versions=""
+
+        for f in {{ (fs_check.stdout_lines | default([])) | select('search', 'kc\.sh$') | map('quote') | join(' ') }}; do
+          [ -x "$f" ] || continue
+          v=$(timeout 10 "$f" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+          [ -n "$v" ] && versions="${versions}${v}\n"
+        done
+
+        for rt in docker podman; do
+          command -v "$rt" >/dev/null 2>&1 || continue
+          for cid in $($rt ps --format '{{ '{{.ID}} {{.Image}} {{.Names}}' }}' 2>/dev/null | grep -iE 'keycloak|rh-sso|rhbk' | awk '{print $1}'); do
+            v=$(timeout 10 "$rt" exec "$cid" /opt/keycloak/bin/kc.sh --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+            [ -n "$v" ] && versions="${versions}${v}\n"
+          done
+        done
+
+        raw_text=$(cat <<'EOF'
+        {{ (rpm_check.stdout_lines | default([]) + deb_check.stdout_lines | default([]) + container_check.stdout_lines | default([])) | join('\n') }}
+        EOF
+        )
+        parsed=$(printf "%s\n" "$raw_text" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)
+        [ -n "$parsed" ] && versions="${versions}${parsed}\n"
+
+        printf "%b" "$versions" | sort -u | sed '/^$/d'
+      args:
+        executable: /bin/bash
+      register: version_check
+      changed_when: false
+      check_mode: false
+
+    - name: Сбор сводных данных по хосту
+      ansible.builtin.set_fact:
+        kc_os: "{{ ansible_facts['distribution'] | default('Unknown') }} {{ ansible_facts['distribution_version'] | default('') }}"
+        kc_pkgs: >-
+          {{ (rpm_check.stdout_lines | default([]) + deb_check.stdout_lines | default([])) | join(' | ') }}
+        kc_containers: "{{ (container_check.stdout_lines | default([])) | join(' | ') }}"
+        kc_procs: "{{ (proc_check.stdout_lines | default([])) | length }} proc(s)"
+        kc_files: "{{ (fs_check.stdout_lines | default([])) | join(' | ') }}"
+        kc_versions: "{{ version_check.stdout_lines | default([]) }}"
+        kc_found: >-
+          {{ (rpm_check.stdout_lines | default([]) | length > 0)
+             or (deb_check.stdout_lines | default([]) | length > 0)
+             or (container_check.stdout_lines | default([]) | length > 0)
+             or (proc_check.stdout_lines | default([]) | length > 0)
+             or (fs_check.stdout_lines | default([]) | length > 0) }}
+      check_mode: false
+
+    - name: Оценка уязвимости CVE-2026-127227 по найденным версиям
+      ansible.builtin.set_fact:
+        kc_verdict: >-
+          {%- if not kc_found -%}
+            NOT_FOUND
+          {%- elif kc_versions | length == 0 -%}
+            MANUAL_CHECK
+          {%- else -%}
+            {%- set ns = namespace(vuln=false) -%}
+            {%- for v in kc_versions -%}
+              {%- if v.startswith('7.6.') -%}
+                {%- if v is version('7.6.15', '<') -%}{%- set ns.vuln = true -%}{%- endif -%}
+              {%- elif v.startswith('26.4.') -%}
+                {%- if v is version('26.4.19', '<') -%}{%- set ns.vuln = true -%}{%- endif -%}
+              {%- elif v.startswith('26.6.') -%}
+                {%- if v is version('26.6.10', '<') -%}{%- set ns.vuln = true -%}{%- endif -%}
+              {%- else -%}
+                {%- if v is version('26.8.3', '<') -%}{%- set ns.vuln = true -%}{%- endif -%}
+              {%- endif -%}
+            {%- endfor -%}
+            {{ 'VULNERABLE' if ns.vuln else 'OK' }}
+          {%- endif -%}
+      check_mode: false
+
+    - name: Сохранение списка проверенных Linux-хостов для итогового отчёта
+      ansible.builtin.set_fact:
+        audited_linux_hosts: "{{ ansible_play_hosts_all }}"
+      delegate_to: localhost
+      delegate_facts: true
+      run_once: true
+      become: false
+      check_mode: false
+
+- name: Read-only аудит Kubernetes-кластеров (поды и CRD keycloaks) и сборка отчёта
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: false
+  vars:
+    report_path: "./keycloak_audit_report.csv"
+    # Оставьте пустым для проверки текущего контекста, или укажите список: ["prod-k8s", "stage-k8s"]
+    k8s_contexts: []
+    # Пытаться ли выполнить kubectl exec kc.sh --version, если версия не видна в теге образа
+    k8s_try_exec: true
+
+  tasks:
+    - name: Проверка наличия kubectl на управляющем хосте
+      ansible.builtin.command: which kubectl
+      register: kubectl_bin
+      failed_when: false
+      changed_when: false
+      check_mode: false
+
+    - name: Получение списка контекстов Kubernetes для проверки
+      ansible.builtin.shell: |
+        if [ {{ k8s_contexts | length }} -gt 0 ]; then
+          printf "%s\n" {{ k8s_contexts | map('quote') | join(' ') }}
+        else
+          kubectl config current-context 2>/dev/null || true
+        fi
+      args:
+        executable: /bin/bash
+      when: kubectl_bin.rc == 0
+      register: k8s_ctx_list
+      changed_when: false
+      check_mode: false
+
+    - name: Поиск подов и CRD keycloaks в кластерах Kubernetes
+      ansible.builtin.shell: |
+        set -euo pipefail
+        ctx="{{ item }}"
+        found_any=0
+
+        if ! kubectl --context="$ctx" get ns --request-timeout=10s >/dev/null 2>&1; then
+          exit 1
+        fi
+
+        # 1. Поиск подов Keycloak
+        pods=$(kubectl --context="$ctx" get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.status.phase}{"\t"}{range .spec.containers[*]}{.image}{","}{end}{"\n"}{end}' 2>/dev/null | grep -iE 'keycloak|rh-sso|rhbk' || true)
+
+        if [ -n "$pods" ]; then
+          found_any=1
+          while IFS=$'\t' read -r ns pod phase images; do
+            images="${images%,}"
+            ver=$(printf "%s\n" "$images" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u | paste -sd '|' - || true)
+
+            if [ -z "$ver" ] && [ "{{ k8s_try_exec | lower }}" = "true" ] && [ "$phase" = "Running" ]; then
+              ver=$(timeout 10 kubectl --context="$ctx" exec -n "$ns" "$pod" -- /opt/keycloak/bin/kc.sh --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+            fi
+
+            printf "POD\t%s\t%s\t%s\t%s\t%s\t%s\n" "$ctx" "$ns" "$pod" "$phase" "$images" "$ver"
+          done <<< "$pods"
+        fi
+
+        # 2. Поиск кастомных ресурсов Keycloak Operator (CRD keycloaks)
+        crds=$(kubectl --context="$ctx" get keycloaks -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.instances}{"\t"}{.spec.image}{"\n"}{end}' 2>/dev/null || true)
+
+        if [ -n "$crds" ]; then
+          found_any=1
+          while IFS=$'\t' read -r ns name instances image; do
+            [ -z "$instances" ] && instances="default"
+            [ -z "$image" ] && image="operator-default"
+            ver=$(printf "%s\n" "$image" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u | paste -sd '|' - || true)
+            printf "CRD\t%s\t%s\t%s\t%s\t%s\t%s\n" "$ctx" "$ns" "$name" "instances:${instances}" "$image" "$ver"
+          done <<< "$crds"
+        fi
+
+        if [ "$found_any" -eq 0 ]; then
+          printf "EMPTY\t%s\n" "$ctx"
+        fi
+      args:
+        executable: /bin/bash
+      loop: "{{ k8s_ctx_list.stdout_lines | default([]) }}"
+      when: kubectl_bin.rc == 0 and (k8s_ctx_list.stdout_lines | default([]) | length > 0)
+      register: k8s_raw
+      failed_when: false
+      changed_when: false
+      check_mode: false
+
+    - name: Подготовка строк Kubernetes и оценка вердикта CVE-2026-127227
+      ansible.builtin.set_fact:
+        k8s_report_rows: >-
+          {%- set rows = [] -%}
+          {%- for res in (k8s_raw.results | default([])) -%}
+            {%- if res.rc | default(1) != 0 -%}
+              {%- set _ = rows.append({
+                'host': 'k8s:' ~ res.item,
+                'os': 'Kubernetes',
+                'verdict': 'UNREACHABLE',
+                'versions': '',
+                'containers': 'Ошибка доступа к контексту kubectl'
+              }) -%}
+            {%- else -%}
+              {%- for line in (res.stdout_lines | default([])) -%}
+                {%- set parts = line.split('\t') -%}
+                {%- if parts[0] == 'EMPTY' -%}
+                  {%- set _ = rows.append({
+                    'host': 'k8s:' ~ parts[1],
+                    'os': 'Kubernetes',
+                    'verdict': 'NOT_FOUND',
+                    'versions': '',
+                    'containers': ''
+                  }) -%}
+                {%- elif parts[0] in ['POD', 'CRD'] -%}
+                  {%- set vers = parts[6].split('|') if (parts | length > 6 and parts[6] != '') else [] -%}
+                  {%- if vers | length == 0 -%}
+                    {%- set verdict = 'MANUAL_CHECK' -%}
+                  {%- else -%}
+                    {%- set ns = namespace(vuln=false) -%}
+                    {%- for v in vers -%}
+                      {%- if v.startswith('7.6.') -%}
+                        {%- if v is version('7.6.15', '<') -%}{%- set ns.vuln = true -%}{%- endif -%}
+                      {%- elif v.startswith('26.4.') -%}
+                        {%- if v is version('26.4.19', '<') -%}{%- set ns.vuln = true -%}{%- endif -%}
+                      {%- elif v.startswith('26.6.') -%}
+                        {%- if v is version('26.6.10', '<') -%}{%- set ns.vuln = true -%}{%- endif -%}
+                      {%- else -%}
+                        {%- if v is version('26.8.3', '<') -%}{%- set ns.vuln = true -%}{%- endif -%}
+                      {%- endif -%}
+                    {%- endfor -%}
+                    {%- set verdict = 'VULNERABLE' if ns.vuln else 'OK' -%}
+                  {%- endif -%}
+                  {%- set prefix = 'k8s:' if parts[0] == 'POD' else 'k8s-crd:' -%}
+                  {%- set os_label = 'Kubernetes (Pod)' if parts[0] == 'POD' else 'Kubernetes (Keycloak CRD)' -%}
+                  {%- set _ = rows.append({
+                    'host': prefix ~ parts[1] ~ '/' ~ parts[2] ~ '/' ~ parts[3],
+                    'os': os_label,
+                    'verdict': verdict,
+                    'versions': vers | join(' | '),
+                    'containers': parts[5] ~ ' [' ~ parts[4] ~ ']'
+                  }) -%}
+                {%- endif -%}
+              {%- endfor -%}
+            {%- endif -%}
+          {%- endfor -%}
+          {{ rows }}
+      check_mode: false
+
+    - name: Формирование единого CSV-отчета (UTF-8 BOM, разделитель ;)
+      ansible.builtin.copy:
+        dest: "{{ report_path }}"
+        mode: "0644"
+        content: |
+          {{ '\ufeff' }}Host;OS;Verdict;Detected_Versions;Packages;Containers;Processes;Standalone_Files
+          {% for host in (audited_linux_hosts | default([])) %}
+          {% set hv = hostvars[host] %}
+          "{{ host }}";"{{ hv.kc_os | default('UNREACHABLE') }}";"{{ hv.kc_verdict | default('UNREACHABLE') }}";"{{ (hv.kc_versions | default([])) | join(' | ') }}";"{{ hv.kc_pkgs | default('') | replace('"', "'") }}";"{{ hv.kc_containers | default('') | replace('"', "'") }}";"{{ hv.kc_procs | default('') }}";"{{ hv.kc_files | default('') | replace('"', "'") }}"
+          {% endfor %}
+          {% for row in (k8s_report_rows | default([])) %}
+          "{{ row.host }}";"{{ row.os }}";"{{ row.verdict }}";"{{ row.versions }}";"";"{{ row.containers | replace('"', "'") }}";"";""
+          {% endfor %}
+      check_mode: false
