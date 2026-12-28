@@ -1,0 +1,222 @@
+---
+- name: Read-only аудит небезопасных портов (хост + Docker/Podman + файрвол)
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    insecure_ports: "20,21,23,69,80,111,135,137,138,139,161,162,389,445,512,513,514,2375,6379,8080,11211"
+    report_path: "./redos_insecure_ports_containers_report.csv"
+
+  tasks:
+
+    - name: Сбор небезопасных портов хоста, контейнеров и правил файрвола
+      ansible.builtin.shell: |
+        python3 - << 'EOF'
+        import re
+        import shutil
+        import subprocess
+        import sys
+
+        target_ports = set(p.strip() for p in "{{ insecure_ports }}".split(",") if p.strip())
+
+        def run(cmd):
+            res = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            return res.returncode, res.stdout.strip()
+
+        def is_loopback(addr):
+            return addr.startswith("127.") or addr in ("::1", "[::1]")
+
+        # 1. Собираем опубликованные порты Docker и Podman
+        # Ключ: (port_str, proto) -> list of (runtime, container_name, bind_addr)
+        container_ports = {}
+        port_map_re = re.compile(r'([^,\s]+):(\d+)(?:-(\d+))?->\d+(?:-\d+)?/(tcp|udp)')
+
+        for runtime in ("docker", "podman"):
+            if not shutil.which(runtime):
+                continue
+            rc, out = run(f"{runtime} ps --format '{% raw %}{{.Names}}|{{.Ports}}{% endraw %}'")
+            if rc != 0 or not out:
+                continue
+            for line in out.splitlines():
+                if "|" not in line:
+                    continue
+                cname, ports_str = line.split("|", 1)
+                for m in port_map_re.finditer(ports_str):
+                    bind_addr, p_start, p_end, proto = m.groups()
+                    if is_loopback(bind_addr):
+                        continue
+                    start_i = int(p_start)
+                    end_i = int(p_end) if p_end else start_i
+                    for p_int in range(start_i, end_i + 1):
+                        p_str = str(p_int)
+                        if p_str in target_ports:
+                            container_ports.setdefault((p_str, proto), []).append(
+                                (runtime, cname.replace(";", ","), f"{bind_addr}:{p_str}")
+                            )
+
+        # 2. Собираем слушающие сокеты хоста через ss (кроме localhost)
+        findings = []
+        seen_container_keys = set()
+
+        rc, ss_out = run("ss -tulpnH")
+        if rc == 0 and ss_out:
+            for line in ss_out.splitlines():
+                parts = line.split()
+                if len(parts) < 5:
+                    continue
+                proto = parts[0].lower()
+                proto_base = "tcp" if proto.startswith("tcp") else ("udp" if proto.startswith("udp") else proto)
+                local_addr = parts[4]
+                if local_addr.startswith("127.") or local_addr.startswith("[::1]"):
+                    continue
+
+                m = re.search(r':(\d+)$', local_addr)
+                if not m:
+                    continue
+                port = m.group(1)
+                if port not in target_ports:
+                    continue
+
+                proc = parts[6].replace(";", ",") if len(parts) > 6 else "unknown"
+
+                # Если сокет принадлежит контейнеру (например, docker-proxy или conmon/slirp4netns)
+                if (port, proto_base) in container_ports:
+                    seen_container_keys.add((port, proto_base))
+                    for runtime, cname, bind_str in container_ports[(port, proto_base)]:
+                        findings.append((f"{runtime}:{cname}", proto_base, local_addr, port, proc))
+                else:
+                    findings.append(("host", proto_base, local_addr, port, proc))
+
+        # Добавляем контейнерные порты, которых нет в ss (например, при userland-proxy=false)
+        for (port, proto_base), items in container_ports.items():
+            if (port, proto_base) not in seen_container_keys:
+                for runtime, cname, bind_str in items:
+                    findings.append((f"{runtime}:{cname}", proto_base, bind_str, port, f"{runtime}-nat"))
+
+        if not findings:
+            sys.exit(0)
+
+        # 3. Определяем активный файрвол и собираем правила
+        _, fw_active = run("systemctl is-active firewalld")
+        fw_backend = "none"
+        fw_open_ports = set()
+        fw_open_ranges = []
+        fw_default_accept = False
+        fw_rich_rules = ""
+        ipt_rules = ""
+
+        # Проверяем цепочки Docker в iptables (обход firewalld)
+        rc_docker_ipt, docker_ipt_out = run("iptables -S DOCKER")
+        docker_iptables_active = (rc_docker_ipt == 0 and bool(docker_ipt_out))
+        _, docker_user_out = run("iptables -S DOCKER-USER")
+        docker_user_has_drops = bool(re.search(r'-j (DROP|REJECT)', docker_user_out))
+
+        if fw_active == "active":
+            fw_backend = "firewalld"
+            _, zones_out = run("firewall-cmd --get-active-zones")
+            zones = [z.strip() for z in zones_out.splitlines() if z and not z.startswith(" ")]
+            if not zones:
+                _, def_zone = run("firewall-cmd --get-default-zone")
+                zones = [def_zone] if def_zone else []
+
+            for zone in zones:
+                _, target = run(f"firewall-cmd --zone={zone} --get-target")
+                if target == "ACCEPT":
+                    fw_default_accept = True
+
+                _, ports_out = run(f"firewall-cmd --zone={zone} --list-ports")
+                for token in ports_out.split():
+                    if "/" not in token:
+                        continue
+                    p_part, p_proto = token.split("/", 1)
+                    if "-" in p_part:
+                        s, e = p_part.split("-", 1)
+                        if s.isdigit() and e.isdigit():
+                            fw_open_ranges.append((int(s), int(e), p_proto))
+                    elif p_part.isdigit():
+                        fw_open_ports.add((int(p_part), p_proto))
+
+                _, svcs_out = run(f"firewall-cmd --zone={zone} --list-services")
+                for svc in svcs_out.split():
+                    _, svc_info = run(f"firewall-cmd --info-service={svc}")
+                    for info_line in svc_info.splitlines():
+                        if info_line.strip().startswith("ports:"):
+                            for token in info_line.split(":", 1)[1].split():
+                                if "/" not in token:
+                                    continue
+                                p_part, p_proto = token.split("/", 1)
+                                if "-" in p_part:
+                                    s, e = p_part.split("-", 1)
+                                    if s.isdigit() and e.isdigit():
+                                        fw_open_ranges.append((int(s), int(e), p_proto))
+                                elif p_part.isdigit():
+                                    fw_open_ports.add((int(p_part), p_proto))
+
+                _, rich_out = run(f"firewall-cmd --zone={zone} --list-rich-rules")
+                fw_rich_rules += "\n" + rich_out
+        else:
+            rc_ipt, ipt_out = run("iptables -S INPUT")
+            if rc_ipt == 0 and ipt_out:
+                fw_backend = "iptables"
+                ipt_rules = ipt_out
+                if "-P INPUT ACCEPT" in ipt_out:
+                    fw_default_accept = True
+            else:
+                fw_backend = "none"
+                fw_default_accept = True
+
+        # 4. Оцениваем внешнюю доступность каждого порта
+        def check_access(source, port_str, proto):
+            # Особый случай: Docker пробрасывает порты через iptables (PREROUTING/FORWARD) в обход firewalld INPUT
+            if source.startswith("docker:") and docker_iptables_active:
+                if docker_user_has_drops:
+                    return "OPEN (docker iptables bypass - check DOCKER-USER)"
+                return "OPEN (docker iptables bypass)"
+
+            p_int = int(port_str)
+            if fw_backend == "firewalld":
+                if fw_default_accept:
+                    return "OPEN (zone target ACCEPT)"
+                if (p_int, proto) in fw_open_ports:
+                    return "OPEN (firewalld port/service)"
+                for s, e, r_proto in fw_open_ranges:
+                    if r_proto == proto and s <= p_int <= e:
+                        return "OPEN (firewalld range)"
+                if re.search(rf'port="{port_str}".*accept', fw_rich_rules):
+                    return "OPEN (firewalld rich-rule)"
+                return "BLOCKED (firewalld)"
+
+            if fw_backend == "iptables":
+                if re.search(rf'-A INPUT.*-p {proto}.*--dport {port_str}\b.*-j ACCEPT', ipt_rules):
+                    return "OPEN (iptables ACCEPT rule)"
+                if re.search(rf'-A INPUT.*-p {proto}.*--dport {port_str}\b.*-j (DROP|REJECT)', ipt_rules):
+                    return "BLOCKED (iptables DROP/REJECT)"
+                if fw_default_accept:
+                    return "OPEN (iptables policy ACCEPT)"
+                return "BLOCKED (iptables policy DROP)"
+
+            return "OPEN (no active firewall)"
+
+        host = "{{ inventory_hostname }}"
+        ip = "{{ ansible_default_ipv4.address | default('N/A') }}"
+        for source, proto, local_addr, port, proc in findings:
+            access = check_access(source, port, proto)
+            print(f"{host};{ip};{source};{proto};{local_addr};{port};{proc};{fw_backend};{access}")
+        EOF
+      register: audit_output
+      changed_when: false
+
+    - name: Сохранение сводного CSV-отчёта (UTF-8 BOM, разделитель ;)
+      ansible.builtin.copy:
+        dest: "{{ report_path }}"
+        content: |-
+          {{ '\ufeff' }}Host;IP;Source;Protocol;Listen_Address;Port;Process;Firewall_Backend;External_Access
+          {% for host in ansible_play_hosts_all %}
+          {% for row in hostvars[host].audit_output.stdout_lines | default([]) %}
+          {{ row }}
+          {% endfor %}
+          {% endfor %}
+      delegate_to: adm.lin
+      run_once: true
+      become: false
