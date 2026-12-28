@@ -1,5 +1,5 @@
 ---
-- name: Read-only аудит Keycloak / RHBK / RH-SSO (Linux и Kubernetes) на CVE-2026-127227
+- name: Read-only аудит Keycloak / RHBK / RH-SSO (Linux и обособленные кластеры K8s) на CVE-2026-127227
   hosts: all
   become: true
   gather_facts: true
@@ -7,8 +7,6 @@
     search_dirs: "/opt /usr/local /srv /var/lib /home"
     report_dir: "/tmp/keycloak_audit_reports"
     report_filename: "keycloak_cve_2026_127227_{{ lookup('pipe', 'date +%Y-%m-%d_%H%M') }}.csv"
-    # Оставьте пустым для проверки текущего контекста, или укажите список: ["prod-k8s", "stage-k8s"]
-    k8s_contexts: []
     # Пытаться ли выполнить kubectl exec kc.sh --version, если версия не видна в теге образа
     k8s_try_exec: true
 
@@ -119,6 +117,82 @@
       changed_when: false
       check_mode: false
 
+    - name: Локальный аудит Kubernetes (поды и CRD keycloaks) на узлах с kubectl и kubeconfig
+      ansible.builtin.shell:
+        executable: /bin/bash
+        cmd: |
+          set -o pipefail
+          export PATH="$PATH:/usr/local/bin:/var/lib/rancher/rke2/bin"
+
+          KCTL=""
+          if command -v kubectl >/dev/null 2>&1; then
+            KCTL="kubectl"
+          elif command -v k3s >/dev/null 2>&1; then
+            KCTL="k3s kubectl"
+          else
+            exit 0
+          fi
+
+          shopt -s nullglob
+          kcfg_candidates=(
+            /etc/kubernetes/admin.conf
+            /etc/rancher/k3s/k3s.yaml
+            /etc/rancher/rke2/rke2.yaml
+            /root/.kube/config
+            /home/*/.kube/config
+          )
+          shopt -u nullglob
+
+          seen_clusters=""
+
+          for kcfg in "${kcfg_candidates[@]}"; do
+            [ -r "$kcfg" ] || continue
+            export KUBECONFIG="$kcfg"
+
+            cluster_id=$($KCTL get ns kube-system -o jsonpath='{.metadata.uid}' --request-timeout=10s 2>/dev/null || true)
+            [ -n "$cluster_id" ] || continue
+
+            case " $seen_clusters " in
+              *" $cluster_id "*) continue ;;
+            esac
+            seen_clusters="${seen_clusters} ${cluster_id}"
+
+            pods=$($KCTL get pods -A \
+              -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.status.phase}{"\t"}{range .spec.containers[*]}{.image}{","}{end}{"\n"}{end}' \
+              2>/dev/null | grep -iE 'keycloak|rh-sso|rhbk' || true)
+
+            if [ -n "$pods" ]; then
+              while IFS=$'\t' read -r ns pod phase images; do
+                images="${images%,}"
+                ver=$(printf "%s\n" "$images" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u | paste -sd '|' - || true)
+
+                if [ -z "$ver" ] && [ "{{ k8s_try_exec | lower }}" = "true" ] && [ "$phase" = "Running" ]; then
+                  ver=$(timeout 10 $KCTL exec -n "$ns" "$pod" -- /opt/keycloak/bin/kc.sh --version 2>/dev/null \
+                    | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+                fi
+
+                printf "POD\t%s\t%s\t%s\t%s\t%s\t%s\n" "$cluster_id" "$ns" "$pod" "$phase" "$images" "$ver"
+              done <<< "$pods"
+            fi
+
+            crds=$($KCTL get keycloaks -A \
+              -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.instances}{"\t"}{.spec.image}{"\n"}{end}' \
+              2>/dev/null || true)
+
+            if [ -n "$crds" ]; then
+              while IFS=$'\t' read -r ns name instances image; do
+                [ -z "$instances" ] && instances="default"
+                [ -z "$image" ] && image="operator-default"
+                ver=$(printf "%s\n" "$image" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u | paste -sd '|' - || true)
+                printf "CRD\t%s\t%s\t%s\t%s\t%s\t%s\n" "$cluster_id" "$ns" "$name" "instances:${instances}" "$image" "$ver"
+              done <<< "$crds"
+            fi
+          done
+      register: k8s_local_raw
+      failed_when: false
+      changed_when: false
+      check_mode: false
+
     - name: Сбор сводных данных по хосту
       ansible.builtin.set_fact:
         kc_os: "{{ ansible_facts['distribution'] | default('Unknown') }} {{ ansible_facts['distribution_version'] | default('') }}"
@@ -128,6 +202,7 @@
         kc_procs: "{{ (proc_check.stdout_lines | default([])) | length }} proc(s)"
         kc_files: "{{ (fs_check.stdout_lines | default([])) | join(' | ') }}"
         kc_versions: "{{ version_check.stdout_lines | default([]) }}"
+        kc_k8s_lines: "{{ k8s_local_raw.stdout_lines | default([]) }}"
         kc_found: >-
           {{ (rpm_check.stdout_lines | default([]) | length > 0)
              or (deb_check.stdout_lines | default([]) | length > 0)
@@ -160,113 +235,24 @@
           {%- endif -%}
       check_mode: false
 
-    - name: Аудит Kubernetes и сохранение единого CSV-отчёта на adm.lin
+    - name: Агрегация результатов и сохранение единого CSV-отчёта на adm.lin
       delegate_to: adm.lin
       run_once: true
       become: false
       check_mode: false
       block:
-        - name: Проверка наличия kubectl на adm.lin
-          ansible.builtin.command:
-            cmd: which kubectl
-          register: kubectl_bin
-          failed_when: false
-          changed_when: false
-
-        - name: Получение списка контекстов Kubernetes для проверки
-          ansible.builtin.shell:
-            executable: /bin/bash
-            cmd: |
-              if [ {{ k8s_contexts | length }} -gt 0 ]; then
-                printf "%s\n" {{ k8s_contexts | map('quote') | join(' ') }}
-              else
-                kubectl config current-context 2>/dev/null || true
-              fi
-          when: kubectl_bin.rc == 0
-          register: k8s_ctx_list
-          changed_when: false
-
-        - name: Поиск подов и CRD keycloaks в кластерах Kubernetes
-          ansible.builtin.shell:
-            executable: /bin/bash
-            cmd: |
-              set -euo pipefail
-              ctx="{{ item }}"
-              found_any=0
-
-              if ! kubectl --context="$ctx" get ns --request-timeout=10s >/dev/null 2>&1; then
-                exit 1
-              fi
-
-              pods=$(kubectl --context="$ctx" get pods -A \
-                -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.status.phase}{"\t"}{range .spec.containers[*]}{.image}{","}{end}{"\n"}{end}' \
-                2>/dev/null | grep -iE 'keycloak|rh-sso|rhbk' || true)
-
-              if [ -n "$pods" ]; then
-                found_any=1
-                while IFS=$'\t' read -r ns pod phase images; do
-                  images="${images%,}"
-                  ver=$(printf "%s\n" "$images" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u | paste -sd '|' - || true)
-
-                  if [ -z "$ver" ] && [ "{{ k8s_try_exec | lower }}" = "true" ] && [ "$phase" = "Running" ]; then
-                    ver=$(timeout 10 kubectl --context="$ctx" exec -n "$ns" "$pod" -- /opt/keycloak/bin/kc.sh --version 2>/dev/null \
-                      | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
-                  fi
-
-                  printf "POD\t%s\t%s\t%s\t%s\t%s\t%s\n" "$ctx" "$ns" "$pod" "$phase" "$images" "$ver"
-                done <<< "$pods"
-              fi
-
-              crds=$(kubectl --context="$ctx" get keycloaks -A \
-                -o jsonpath='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.instances}{"\t"}{.spec.image}{"\n"}{end}' \
-                2>/dev/null || true)
-
-              if [ -n "$crds" ]; then
-                found_any=1
-                while IFS=$'\t' read -r ns name instances image; do
-                  [ -z "$instances" ] && instances="default"
-                  [ -z "$image" ] && image="operator-default"
-                  ver=$(printf "%s\n" "$image" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u | paste -sd '|' - || true)
-                  printf "CRD\t%s\t%s\t%s\t%s\t%s\t%s\n" "$ctx" "$ns" "$name" "instances:${instances}" "$image" "$ver"
-                done <<< "$crds"
-              fi
-
-              if [ "$found_any" -eq 0 ]; then
-                printf "EMPTY\t%s\n" "$ctx"
-              fi
-          loop: "{{ k8s_ctx_list.stdout_lines | default([]) }}"
-          when:
-            - kubectl_bin.rc == 0
-            - k8s_ctx_list.stdout_lines | default([]) | length > 0
-          register: k8s_raw
-          failed_when: false
-          changed_when: false
-
-        - name: Подготовка строк Kubernetes и оценка вердикта CVE-2026-127227
+        - name: Дедупликация находок Kubernetes по ID кластера и оценка вердикта
           ansible.builtin.set_fact:
             k8s_report_rows: >-
               {%- set rows = [] -%}
-              {%- for res in (k8s_raw.results | default([])) -%}
-                {%- if res.rc | default(1) != 0 -%}
-                  {%- set _ = rows.append({
-                    'host': 'k8s:' ~ res.item,
-                    'os': 'Kubernetes',
-                    'verdict': 'UNREACHABLE',
-                    'versions': '',
-                    'containers': 'Ошибка доступа к контексту kubectl'
-                  }) -%}
-                {%- else -%}
-                  {%- for line in (res.stdout_lines | default([])) -%}
-                    {%- set parts = line.split('\t') -%}
-                    {%- if parts[0] == 'EMPTY' -%}
-                      {%- set _ = rows.append({
-                        'host': 'k8s:' ~ parts[1],
-                        'os': 'Kubernetes',
-                        'verdict': 'NOT_FOUND',
-                        'versions': '',
-                        'containers': ''
-                      }) -%}
-                    {%- elif parts[0] in ['POD', 'CRD'] -%}
+              {%- set seen = [] -%}
+              {%- for host in ansible_play_hosts_all -%}
+                {%- for line in (hostvars[host].kc_k8s_lines | default([])) -%}
+                  {%- set parts = line.split('\t') -%}
+                  {%- if parts | length >= 6 and parts[0] in ['POD', 'CRD'] -%}
+                    {%- set dedup_key = parts[0] ~ ':' ~ parts[1] ~ ':' ~ parts[2] ~ ':' ~ parts[3] -%}
+                    {%- if dedup_key not in seen -%}
+                      {%- set _ = seen.append(dedup_key) -%}
                       {%- set vers = parts[6].split('|') if (parts | length > 6 and parts[6] != '') else [] -%}
                       {%- if vers | length == 0 -%}
                         {%- set verdict = 'MANUAL_CHECK' -%}
@@ -288,15 +274,15 @@
                       {%- set prefix = 'k8s:' if parts[0] == 'POD' else 'k8s-crd:' -%}
                       {%- set os_label = 'Kubernetes (Pod)' if parts[0] == 'POD' else 'Kubernetes (Keycloak CRD)' -%}
                       {%- set _ = rows.append({
-                        'host': prefix ~ parts[1] ~ '/' ~ parts[2] ~ '/' ~ parts[3],
+                        'host': prefix ~ host ~ '/' ~ parts[2] ~ '/' ~ parts[3],
                         'os': os_label,
                         'verdict': verdict,
                         'versions': vers | join(' | '),
                         'containers': parts[5] ~ ' [' ~ parts[4] ~ ']'
                       }) -%}
                     {%- endif -%}
-                  {%- endfor -%}
-                {%- endif -%}
+                  {%- endif -%}
+                {%- endfor -%}
               {%- endfor -%}
               {{ rows }}
 
