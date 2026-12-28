@@ -37,6 +37,7 @@
       ansible.builtin.shell:
         executable: /bin/bash
         cmd: |
+          {% raw %}
           set -o pipefail
           results=""
           if command -v docker >/dev/null 2>&1; then
@@ -56,6 +57,7 @@
             [ -n "$out" ] && results="${results}${out}\n"
           fi
           printf "%b" "$results"
+          {% endraw %}
       register: container_check
       changed_when: false
       check_mode: false
