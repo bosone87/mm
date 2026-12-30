@@ -25,15 +25,22 @@
 
         def get_containers():
             containers = []
-            # Docker
+            # Docker (через JSON без Go-шаблонов)
             if shutil.which("docker"):
                 ids = run_cmd(["docker", "ps", "-q"]).splitlines()
                 for cid in ids:
-                    raw = run_cmd(["docker", "inspect", "--format", "{{.Name}}|{{.Config.Image}}|{{.State.Pid}}", cid])
-                    if raw and "|" in raw:
-                        name, image, pid = raw.split("|", 2)
-                        containers.append(("docker", name.lstrip("/"), image, pid))
-            # Kubernetes (containerd / CRI-O via crictl)
+                    raw = run_cmd(["docker", "inspect", cid])
+                    if raw:
+                        try:
+                            info = json.loads(raw)[0]
+                            name = info.get("Name", "").lstrip("/")
+                            image = info.get("Config", {}).get("Image", "unknown")
+                            pid = str(info.get("State", {}).get("Pid", 0))
+                            if pid != "0":
+                                containers.append(("docker", name, image, pid))
+                        except Exception:
+                            pass
+            # Kubernetes (containerd / CRI-O через crictl)
             if shutil.which("crictl"):
                 raw = run_cmd(["crictl", "ps", "-o", "json"])
                 if raw:
@@ -181,5 +188,45 @@
           {{ h }},{{ item.runtime }},{{ item.container }},{{ item.image }},{{ item.tomcat_version }},{{ item.version_vulnerable }},{{ item.ext_security_constraint }},{{ item.status }}
           {% endfor %}
           {% endfor %}
+      delegate_to: "{{ report_host }}"
+      run_once: true
+
+    - name: Вывод краткой сводной статистики в консоль
+      ansible.builtin.debug:
+        msg: "{{ summary_text.strip().splitlines() }}"
+      vars:
+        summary_text: |
+          {% set ns = namespace(
+            hosts_with_tomcat=0,
+            c_vuln_cfg=0, h_vuln_cfg=0,
+            c_vuln_no_ext=0, h_vuln_no_ext=0,
+            c_patched=0, h_patched=0,
+            c_manual=0, h_manual=0
+          ) %}
+          {% for h in ansible_play_hosts %}
+            {% set findings = hostvars[h].cve_findings | default([]) %}
+            {% if findings | length > 0 %}
+              {% set ns.hosts_with_tomcat = ns.hosts_with_tomcat + 1 %}
+              {% set vc = findings | selectattr('status', 'equalto', 'VULNERABLE_CONFIG') | list | length %}
+              {% set vne = findings | selectattr('status', 'equalto', 'VULN_VER_NO_EXT_CONSTRAINT') | list | length %}
+              {% set p = findings | selectattr('status', 'equalto', 'PATCHED') | list | length %}
+              {% set m = findings | selectattr('status', 'equalto', 'MANUAL_CHECK') | list | length %}
+              {% set ns.c_vuln_cfg = ns.c_vuln_cfg + vc %}
+              {% if vc > 0 %}{% set ns.h_vuln_cfg = ns.h_vuln_cfg + 1 %}{% endif %}
+              {% set ns.c_vuln_no_ext = ns.c_vuln_no_ext + vne %}
+              {% if vne > 0 %}{% set ns.h_vuln_no_ext = ns.h_vuln_no_ext + 1 %}{% endif %}
+              {% set ns.c_patched = ns.c_patched + p %}
+              {% if p > 0 %}{% set ns.h_patched = ns.h_patched + 1 %}{% endif %}
+              {% set ns.c_manual = ns.c_manual + m %}
+              {% if m > 0 %}{% set ns.h_manual = ns.h_manual + 1 %}{% endif %}
+            {% endif %}
+          {% endfor %}
+          === Сводка аудита CVE-2026-43515 ===
+          Просканировано хостов: {{ ansible_play_hosts | length }} (с Tomcat: {{ ns.hosts_with_tomcat }})
+          VULNERABLE_CONFIG:          {{ ns.c_vuln_cfg }} конт. / {{ ns.h_vuln_cfg }} хост.
+          VULN_VER_NO_EXT_CONSTRAINT: {{ ns.c_vuln_no_ext }} конт. / {{ ns.h_vuln_no_ext }} хост.
+          PATCHED:                    {{ ns.c_patched }} конт. / {{ ns.h_patched }} хост.
+          MANUAL_CHECK:               {{ ns.c_manual }} конт. / {{ ns.h_manual }} хост.
+          Отчёт: {{ report_host }}:{{ report_path }}
       delegate_to: "{{ report_host }}"
       run_once: true
